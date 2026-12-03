@@ -13,7 +13,7 @@ An all-in-one Lovelace card for Frigate: recent detection gallery, WebRTC live v
 <details>
 <summary><strong>Contents</strong></summary>
 
-- [What's New](#whats-new-in-v27)
+- [What's New](#whats-new-in-v28)
 - [Features](#features)
 - [Installation](#installation)
 - [Usage](#usage)
@@ -29,12 +29,13 @@ An all-in-one Lovelace card for Frigate: recent detection gallery, WebRTC live v
 
 </details>
 
-## What's New in v2.7
+## What's New in v2.8
 
 - **Interactive Mask Management**: Open **Manage Masks** from any event or the live feed to create, edit, or remove masks over a live camera snapshot. Drag the fill to translate the whole mask, drag any edge to slide that boundary, or drag vertex pins to reshape. Includes one-click `Expand (+10%)`, `Shrink (-10%)`, and `Reset` controls, and an **Add mask** button for masks that start from a blank rectangle instead of an event.
 - **Multi-Label Masking**: Specify comma-separated labels (such as `person, dog`) to apply the same mask polygon across multiple Frigate object filters simultaneously. All copies synchronize and clean up automatically on expiry.
 - **Directly Editable Timeline Start Time**: Click the `Start` chip to directly type hour and minute values with a one-click AM/PM toggle, or step with day and time steppers—eliminating native browser date picker popups.
 - **Restyled Timeline Controls & Finer Skips**: Control panels are grouped into cohesive tonal cards with a round scrubber handle and progress fill. Transport buttons now feature finer skips (`-1m`, `-30s`, `-10s`, `+10s`, `+30s`, `+1m`) that move by wall-clock time and seamlessly stream past video chunk boundaries, with `2h` and `24h` window options.
+- **Timeline Clock Sync & Default Speed**: `timeline_sync_offset` shifts the displayed clock and every seek by a few seconds so the scrubber matches the footage, and `timeline_default_playback_rate` sets the speed the Timeline opens at (`1x` by default).
 - **iPhone and Apple Watch Notification Actions**: Tapping temporary mask actions from iOS and Apple Watch notifications now works reliably by packing the event ID directly into the action identifier, preventing dropped action data.
 - **Smart TV Theater Mode & Event Deduplication**: Full-bleed 16:9 layout on TV browsers with D-pad friendly settings dialogs, alongside an optional `dedupe_events` setting to collapse near-simultaneous detections per camera and label.
 
@@ -328,7 +329,7 @@ The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr
 </p>
 
 * **Interactive Polygon Editor**: Edit mask shapes inline over a live camera snapshot. Drag the fill to move the whole mask, drag edges to slide boundaries, or pull vertex pins. Quick controls let you Expand (+10%), Shrink (-10%), or Reset to Frigate's detected bounding box.
-* **Create masks without an event**: Click **Add mask** in the mask editor, pick a camera, shape the rectangle over its live snapshot, choose labels and a duration, and save. The card generates the mask id and writes it to Frigate just like an event mask.
+* **Create masks without an event**: Click **Add mask** in the mask editor, pick a camera, shape the rectangle over its live snapshot, choose labels and a duration, and save. The card generates the mask id and writes it to Frigate just like an event mask. Requires Frigate Temporary Mask 1.2.0 or newer.
 * **Flexible durations**: Set a mask for 1h, 8h, 24h, 7d, or no expiry with live countdowns. Expired masks prune automatically, including across Frigate restarts and outages.
 * **Multiple object labels**: Enter comma-separated labels (such as `person, dog`) in a mask's Label field to write the same mask under each object filter. Removing or expiring the mask cleans up every copy.
 * **Live previews**: Manage Masks captures a fresh camera snapshot and overlays each active mask polygon.
@@ -355,6 +356,9 @@ The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr
 3. Restart Home Assistant.
 
 The card automatically detects the integration and adds **Temporary Mask**, **Change Duration**, and **Remove Mask** to the context menu.
+
+> [!IMPORTANT]
+> **Add mask requires Frigate Temporary Mask 1.2.0 or newer.** Update the integration in HACS (or re-copy `custom_components/frigate_temp_mask`) before using it; 1.1.0 only accepts event-based masks.
 
 > [!NOTE]
 > **Restart Behavior by Frigate Version**:
