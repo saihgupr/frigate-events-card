@@ -1,5 +1,8 @@
 # Changelog
 
+## [Unreleased]
+- Fixed: **Add mask now says when the integration is too old** — Frigate Temporary Mask 1.1.0 cannot create a mask from a camera and polygon without an event, so the button only produced `Could not add the mask.` The card now reads the mask sensor, blocks Add mask until the integration is 1.2.0 or newer, and shows a Marketplace update notice; a rejected save also repeats those instructions instead of the generic error.
+
 ## [2.8.0] - 2026-12-03
 - Added: **Add masks without an event** — the mask editor now has an **Add mask** button. Pick a camera, drag the starting rectangle over its live snapshot, set labels and a duration, and save. The card creates the mask id and calls `frigate_temp_mask.add_mask` with the polygon, so no event is needed. The integration's `add_mask` action now accepts a manual mask (`camera` + `polygon`, optional `label`, no `event_id`) and generates a `manual-<timestamp>` id. Requires **Frigate Temporary Mask 1.2.0** or newer.
 - Added: **Configurable default timeline playback rate** — `timeline_default_playback_rate` sets the speed the Timeline opens at (`0.5` through `4096`; `'4x'` is also accepted), defaulting to `1`. Clicking the speed readout still resets playback to `1x`.

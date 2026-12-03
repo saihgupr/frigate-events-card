@@ -2,7 +2,7 @@
 
 An all-in-one Lovelace card for Frigate: recent detection gallery, WebRTC live view, continuous timeline playback, and temporary false-positive masking.
 
-**Available directly in HACS** — search for **Frigate Events Card** under Frontend.
+**Available directly in the Home Assistant Marketplace** — open **Settings > Marketplace** and search for **Frigate Events Card**.
 
 ![Demo](images/snapshots/demo.gif)
 ![Screenshot](images/snapshots/timeline.jpeg)
@@ -60,16 +60,16 @@ An all-in-one Lovelace card for Frigate: recent detection gallery, WebRTC live v
 
 ## Installation
 
-### HACS (Recommended)
+### Marketplace (Recommended)
 
-This card is available directly in [HACS](https://hacs.xyz/) (Home Assistant Community Store) — no custom repository required.
+This card is available directly in the [Marketplace](https://www.home-assistant.io/integrations/marketplace/), with no custom repository required.
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=saihgupr&repository=frigate-events-card&category=plugin)
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=saihgupr&repository=frigate-events-card&category=plugin)
 
-1. Open **HACS** in Home Assistant.
+1. Open **Settings > Marketplace** in Home Assistant.
 2. Search for **Frigate Events Card**.
-3. Click on it and select **Download**.
-4. When prompted, reload your browser cache.
+3. Open it and select **Install**.
+4. Reload your browser when it finishes.
 
 ### Manual Installation
 
@@ -337,17 +337,16 @@ The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr
 
 #### Setup
 
-**Option A: Install via HACS (Recommended)**
+**Option A: Install via Marketplace (Recommended)**
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=saihgupr&repository=frigate-temp-mask&category=Integration)
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=saihgupr&repository=frigate-temp-mask&category=integration)
 
-1. Click the **Open in HACS** badge above, or in Home Assistant go to **HACS > Integrations > Custom repositories** and add:
+1. Click the badge above, or in Home Assistant open **Settings > Marketplace** and select **Add from link** in the top-right corner:
    ```text
    https://github.com/saihgupr/frigate-temp-mask
    ```
-   with category **Integration**.
-2. Download the integration and restart Home Assistant.
-3. In Home Assistant, go to **Settings > Devices & Services > Add Integration**, search for **Frigate Temporary Mask**, and click submit (or add `frigate_temp_mask:` to your `configuration.yaml`).
+2. Open **Frigate Temporary Mask** and select **Install**, then restart Home Assistant.
+3. Go to **Settings > Devices & Services > Add Integration**, search for **Frigate Temporary Mask**, and click submit (or add `frigate_temp_mask:` to your `configuration.yaml`).
 
 **Option B: Manual Installation**
 
@@ -358,7 +357,7 @@ The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr
 The card automatically detects the integration and adds **Temporary Mask**, **Change Duration**, and **Remove Mask** to the context menu.
 
 > [!IMPORTANT]
-> **Add mask requires Frigate Temporary Mask 1.2.0 or newer.** Update the integration in HACS (or re-copy `custom_components/frigate_temp_mask`) before using it; 1.1.0 only accepts event-based masks.
+> **Add mask requires Frigate Temporary Mask 1.2.0 or newer.** Update the integration in the Marketplace (or re-copy `custom_components/frigate_temp_mask`) before using it; 1.1.0 only accepts event-based masks.
 
 > [!NOTE]
 > **Restart Behavior by Frigate Version**:

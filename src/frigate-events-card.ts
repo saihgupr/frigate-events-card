@@ -11,6 +11,8 @@ import { getEvents, getRecordings, getEventSnapshotURL, getEventThumbnailURL, si
 import Hls from 'hls.js';
 
 const CARD_VERSION = '2.8.0';
+// Shown when the temp-mask integration predates the manual Add mask path.
+const TEMP_MASK_UPDATE_HINT = 'Update Frigate Temporary Mask to 1.2.0 or newer in the Marketplace, then restart Home Assistant.';
 
 // How often to poll for new events as a fallback (in ms)
 // This handles cases where WebSocket subscriptions silently die
@@ -2511,6 +2513,40 @@ export class FrigateEventsCard extends LitElement {
         fill: currentColor;
         opacity: 0.78;
         flex-shrink: 0;
+      }
+
+      .mask-add-btn-outdated {
+        color: var(--mm-text-2);
+      }
+
+      .mask-update-notice {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        flex-shrink: 0;
+        margin: 0 16px 8px 24px;
+        padding: 10px 12px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--mm-text-2);
+        background: rgba(255, 159, 10, 0.1);
+        background: color-mix(in srgb, var(--mm-warn) 10%, transparent);
+        border: 1px solid rgba(255, 159, 10, 0.3);
+        border: 1px solid color-mix(in srgb, var(--mm-warn) 30%, transparent);
+        border-radius: 10px;
+      }
+
+      .mask-update-notice svg {
+        width: 15px;
+        height: 15px;
+        margin-top: 1px;
+        fill: var(--mm-warn);
+        flex-shrink: 0;
+      }
+
+      .mask-update-notice strong {
+        color: var(--mm-text);
+        font-weight: 600;
       }
 
       .mask-clean-expired-btn {
@@ -5998,6 +6034,18 @@ export class FrigateEventsCard extends LitElement {
     return this._getTemporaryMaskSensor(this.hass?.states)?.attributes?.supports_restart_report === true;
   }
 
+  /**
+   * Add mask needs integration 1.2.0+, the first version whose sensor sets
+   * supports_restart_report. A loaded masks attribute (present since 1.1.0)
+   * proves the sensor has published its attributes; without that check a
+   * sensor still starting up would look old.
+   */
+  private _isTempMaskIntegrationOutdated(): boolean {
+    const attrs = this._getTemporaryMaskSensor(this.hass?.states)?.attributes;
+    if (!Array.isArray(attrs?.masks)) return false;
+    return attrs.supports_restart_report !== true;
+  }
+
   private async _callAddMask(payload: Record<string, unknown>): Promise<boolean | undefined> {
     if (!this.hass?.callService) return undefined;
     const canReport = this._supportsRestartReport();
@@ -7071,8 +7119,9 @@ export class FrigateEventsCard extends LitElement {
     cameras.forEach(cam => {
       if (!createCameras.includes(cam)) createCameras.push(cam);
     });
-    const canCreateMask = this._config?.show_temp_mask !== false
+    const addMaskAvailable = this._config?.show_temp_mask !== false
       && !!this.hass?.services?.['frigate_temp_mask']?.['add_mask'];
+    const tempMaskOutdated = addMaskAvailable && this._isTempMaskIntegrationOutdated();
     if (this._maskCreating && createCameras.length > 0 && !createCameras.includes(this._maskCreateCamera)) {
       this._maskCreateCamera = createCameras[0];
     }
@@ -7374,8 +7423,8 @@ export class FrigateEventsCard extends LitElement {
                   Prune expired (${expiredMasks.length})
                 </button>
               ` : ''}
-              ${canCreateMask ? `
-                <button type="button" class="mask-add-btn" data-action="add-mask" title="Create a new temporary mask">
+              ${addMaskAvailable ? `
+                <button type="button" class="mask-add-btn${tempMaskOutdated ? ' mask-add-btn-outdated' : ''}" data-action="${tempMaskOutdated ? 'add-mask-outdated' : 'add-mask'}" title="${tempMaskOutdated ? TEMP_MASK_UPDATE_HINT : 'Create a new temporary mask'}">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z"/></svg>
                   Add mask
                 </button>
@@ -7386,6 +7435,13 @@ export class FrigateEventsCard extends LitElement {
             </div>
           `}
         </div>
+
+        ${tempMaskOutdated ? `
+          <div class="mask-update-notice" role="status">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 1 21h22L12 2zm1 15h-2v-2h2v2zm0-4h-2V9h2v4z"/></svg>
+            <span><strong>Add mask needs a newer integration.</strong> ${TEMP_MASK_UPDATE_HINT}</span>
+          </div>
+        ` : ''}
 
         ${this._maskCreating ? (createCameras.length > 1 ? `
           <div class="mask-filter-tabs" role="tablist" aria-label="Camera for the new mask">
@@ -7422,7 +7478,9 @@ export class FrigateEventsCard extends LitElement {
             ${filteredMasks.length === 0 && filteredPending.length === 0 ? `
               <div class="mask-empty-state">
                 <h4>Nothing is being ignored</h4>
-                <p>Use Add mask to block a fixed false detection, right-click an event thumbnail to ignore a recurring one, or use the action button on a mobile notification.</p>
+                <p>${tempMaskOutdated
+                  ? 'Right-click an event thumbnail to ignore a recurring detection, or use the action button on a mobile notification.'
+                  : 'Use Add mask to block a fixed false detection, right-click an event thumbnail to ignore a recurring one, or use the action button on a mobile notification.'}</p>
               </div>
             ` : ''}
 
@@ -7487,6 +7545,17 @@ export class FrigateEventsCard extends LitElement {
           if (body) body.scrollTop = 0;
           void this._refreshMaskManagerSnapshots();
         }
+      });
+    });
+
+    container.querySelectorAll('[data-action="add-mask-outdated"]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.dispatchEvent(new CustomEvent('hass-notification', {
+          detail: { message: `Add mask needs a newer integration. ${TEMP_MASK_UPDATE_HINT}` },
+          bubbles: true,
+          composed: true,
+        }));
       });
     });
 
@@ -8249,7 +8318,9 @@ export class FrigateEventsCard extends LitElement {
         saveBtn.textContent = 'Add mask';
       }
       this.dispatchEvent(new CustomEvent('hass-notification', {
-        detail: { message: 'Could not add the mask.' },
+        detail: { message: this._isTempMaskIntegrationOutdated()
+          ? `Could not add the mask. ${TEMP_MASK_UPDATE_HINT}`
+          : 'Could not add the mask.' },
         bubbles: true,
         composed: true,
       }));
