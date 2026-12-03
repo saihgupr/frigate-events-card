@@ -10,7 +10,7 @@ import { FrigateBoundingBox, FrigateEvent, FrigateEventChange, FrigatePathPoint 
 import { getEvents, getRecordings, getEventSnapshotURL, getEventThumbnailURL, signPath, toRelativePath, getCachedSignedPath, subscribeToEvents, getEventClipURL, getEventHlsURL, getVodClipURL, getVodHlsURL, deleteEvent } from './frigate/api';
 import Hls from 'hls.js';
 
-const CARD_VERSION = '2.7.4';
+const CARD_VERSION = '2.8.0';
 
 // How often to poll for new events as a fallback (in ms)
 // This handles cases where WebSocket subscriptions silently die
@@ -33,16 +33,15 @@ const escapeHtml = (value: unknown): string => String(value ?? '')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
 // WebRTC live feed constants
-// Events streamed back from HA's camera/webrtc_offer subscription
+// Events streamed back from HA's camera/webrtc/offer subscription
 type HAWebRtcEvent =
   | { type: 'session'; session_id: string }
   | { type: 'answer'; answer: string }
   | { type: 'candidate'; candidate: RTCIceCandidateInit }
   | { type: 'error'; code: string; message: string };
 
-// Google public STUN servers — used to help establish the peer connection.
-// HA may also return STUN/TURN config via camera/webrtc_client_config, but
-// these cover the common LAN + Nabu Casa remote access case without extra calls.
+// Fallback STUN servers used when HA's camera/webrtc/get_client_config
+// returns no ICE servers or is unavailable on older HA versions.
 const WEBRTC_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
@@ -114,7 +113,9 @@ interface FrigateEventsCardConfig extends LovelaceCardConfig {
   event_click_action?: 'timeline' | 'detail'; // default: 'timeline' — which modal opens when clicking an event
   timeline_show_mute?: boolean;     // default: true
   timeline_default_window_hours?: number; // default: 1
+  timeline_default_playback_rate?: number | string; // default: 1 (must match TIMELINE_PLAYBACK_SPEEDS)
   timeline_event_seek_offset?: number | Record<string, number>;    // default: 0 (seconds added/subtracted, e.g. -26 or { car: -26, person: -10 })
+  timeline_sync_offset?: number | string;  // default: 0. Shifts timeline timestamps against the footage. -3 or '-3s' = 3 seconds behind.
 }
 
 const DEFAULT_CONFIG: Partial<FrigateEventsCardConfig> = {
@@ -140,7 +141,9 @@ const DEFAULT_CONFIG: Partial<FrigateEventsCardConfig> = {
   event_click_action: 'timeline',
   timeline_show_mute: true,
   timeline_default_window_hours: 1,
+  timeline_default_playback_rate: 1,
   timeline_event_seek_offset: 0,
+  timeline_sync_offset: 0,
   title: 'Frigate Events',
   video: true,
   video_on_hover: true,
@@ -201,6 +204,13 @@ export class FrigateEventsCard extends LitElement {
   private _maskManagerExpandedId?: string;
   private _maskEditingId?: string;
   private _maskEditSavingIds = new Set<string>();
+  // Inline "new mask" panel: camera, draft polygon (normalized) and choices
+  // survive the manager's snapshot/timer re-renders.
+  private _maskCreating = false;
+  private _maskCreateCamera = '';
+  private _maskCreatePoly = '';
+  private _maskCreateLabel = 'person';
+  private _maskCreateDurationHours = 24;
   @state() private _localPendingMasks: any[] = [];
   /** Hotkey override for the version badge; independent of config.debug. */
   @state() private _showVersionOverride?: boolean;
@@ -227,6 +237,8 @@ export class FrigateEventsCard extends LitElement {
   private _peerConnection?: RTCPeerConnection;
   private _liveViewSessionId?: string;
   private _liveViewUnsub?: () => void;
+  private _liveViewLegacyProtocol = false;
+  private _webrtcConnectSeq = 0;
   private _intersectionObserver?: IntersectionObserver;
   private _intersectionGraceTimer?: number;
   private _disconnectTimer?: number;
@@ -666,7 +678,8 @@ export class FrigateEventsCard extends LitElement {
 
   /**
    * Negotiate a WebRTC peer connection to the configured camera entity via
-   * Home Assistant's camera/web_rtc_offer WebSocket subscription protocol.
+   * Home Assistant's camera/webrtc/offer WebSocket subscription protocol
+   * (with fallback to legacy camera/web_rtc_offer on HA < 2024.11).
    *
    * This is the same protocol used internally by ha-web-rtc-player, but
    * called directly so we don't depend on HA's internal Lit context providers.
@@ -696,10 +709,44 @@ export class FrigateEventsCard extends LitElement {
       return;
     }
 
+    const connectSeq = ++this._webrtcConnectSeq;
+    let rtcConfig: RTCConfiguration = { iceServers: WEBRTC_STUN_SERVERS };
+    let dataChannelName: string | undefined;
+
+    try {
+      const clientConfig = await this.hass.callWS<{
+        configuration?: RTCConfiguration;
+        dataChannel?: string;
+      }>({
+        type: 'camera/webrtc/get_client_config',
+        entity_id: entity,
+      });
+      if (clientConfig?.configuration) {
+        rtcConfig = {
+          ...clientConfig.configuration,
+          iceServers: clientConfig.configuration.iceServers?.length
+            ? clientConfig.configuration.iceServers
+            : WEBRTC_STUN_SERVERS,
+        };
+      }
+      dataChannelName = clientConfig?.dataChannel;
+    } catch {
+      // Older HA versions or providers without client config fall back to default STUN servers.
+    }
+
+    if (!this.isConnected || connectSeq !== this._webrtcConnectSeq || this._peerConnection) {
+      return;
+    }
+
+    let activePc: RTCPeerConnection | undefined;
     try {
       // --- Peer connection setup ---
-      const pc = new RTCPeerConnection({ iceServers: WEBRTC_STUN_SERVERS });
+      const pc = new RTCPeerConnection(rtcConfig);
+      activePc = pc;
       this._peerConnection = pc;
+      if (dataChannelName) {
+        pc.createDataChannel(dataChannelName);
+      }
 
       const remoteStream = new MediaStream();
       this._remoteStream = remoteStream;
@@ -798,76 +845,134 @@ export class FrigateEventsCard extends LitElement {
         return;
       }
 
-      // --- Subscribe to HA's WebRTC offer/answer event stream ---
-      this._liveViewUnsub = await this.hass.connection.subscribeMessage<HAWebRtcEvent>(
-        async (event) => {
-          // Guard against events arriving after teardown
-          if (!this._peerConnection || this._peerConnection !== pc) return;
+      // --- Trickle ICE + HA WebRTC offer/answer event stream ---
+      const pendingCandidates: RTCIceCandidate[] = [];
+      let usingLegacyProtocol = false;
+      this._liveViewLegacyProtocol = false;
 
-          switch (event.type) {
-            case 'session':
-              this._liveViewSessionId = event.session_id;
-              break;
-
-            case 'answer':
-              try {
-                await pc.setRemoteDescription(
-                  new RTCSessionDescription({ type: 'answer', sdp: event.answer })
-                );
-                this._liveViewError = undefined; // Clear any prior error on success
-              } catch (e) {
-                console.error('Frigate Events Card: Failed to set WebRTC remote description:', e);
-                this._liveViewError = 'Stream negotiation failed';
-                this._teardownWebRTC();
-              }
-              break;
-
-            case 'candidate':
-              try {
-                await pc.addIceCandidate(new RTCIceCandidate(event.candidate));
-              } catch {
-                // Non-fatal — ICE candidate errors can occur as connections transition
-              }
-              break;
-
-            case 'error':
-              console.warn(
-                `Frigate Events Card: WebRTC stream error (${event.code}): ${event.message}`
-              );
-              this._teardownWebRTC(false);
-              if (allowAudio) {
-                console.info('Frigate Events Card: Retrying WebRTC with video-only...');
-                this._startWebRTC(false);
-                return;
-              }
-              this._liveViewError = event.message || 'Camera stream unavailable';
-              break;
-          }
-        },
+      const sendLocalCandidate = (candidate: RTCIceCandidate, sessionId: string) => {
+        if (!this.hass) return;
+        const payload = usingLegacyProtocol
+          ? {
+              type: 'camera/web_rtc_candidate',
+              session_id: sessionId,
+              candidate: candidate.toJSON(),
+            }
+          : {
+              type: 'camera/webrtc/candidate',
+              entity_id: entity,
+              session_id: sessionId,
+              candidate: candidate.toJSON(),
+            };
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { type: 'camera/web_rtc_offer', entity_id: entity, offer: sdpOffer } as any
-      );
-      if (!this.isConnected || this._peerConnection !== pc) {
-        this._teardownWebRTC(true);
-        return;
-      }
+        this.hass.callWS(payload as any).catch(() => {});
+      };
 
-      // --- Trickle ICE: send local candidates to HA as they're discovered ---
       pc.onicecandidate = ({ candidate }) => {
-        if (candidate && this._liveViewSessionId && this.hass) {
-          this.hass.callWS({
-            type: 'camera/web_rtc_candidate',
-            session_id: this._liveViewSessionId,
-            candidate: candidate.toJSON(),
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          } as any).catch(() => {});
+        if (!candidate?.candidate || !this.hass) return;
+        if (this._liveViewSessionId) {
+          sendLocalCandidate(candidate, this._liveViewSessionId);
+        } else {
+          pendingCandidates.push(candidate);
         }
       };
+
+      const handleOfferEvent = async (event: HAWebRtcEvent) => {
+        // Guard against events arriving after teardown
+        if (!this._peerConnection || this._peerConnection !== pc) return;
+
+        switch (event.type) {
+          case 'session':
+            this._liveViewSessionId = event.session_id;
+            while (pendingCandidates.length > 0) {
+              const queued = pendingCandidates.shift()!;
+              sendLocalCandidate(queued, event.session_id);
+            }
+            break;
+
+          case 'answer':
+            try {
+              await pc.setRemoteDescription(
+                new RTCSessionDescription({ type: 'answer', sdp: event.answer })
+              );
+              this._liveViewError = undefined; // Clear any prior error on success
+            } catch (e) {
+              console.error('Frigate Events Card: Failed to set WebRTC remote description:', e);
+              this._liveViewError = 'Stream negotiation failed';
+              this._teardownWebRTC();
+            }
+            break;
+
+          case 'candidate':
+            try {
+              const remoteCandidate =
+                event.candidate.sdpMid || event.candidate.sdpMLineIndex != null
+                  ? new RTCIceCandidate(event.candidate)
+                  : new RTCIceCandidate({
+                      candidate: event.candidate.candidate,
+                      sdpMid: '0',
+                    });
+              await pc.addIceCandidate(remoteCandidate);
+            } catch {
+              // Non-fatal — ICE candidate errors can occur as connections transition
+            }
+            break;
+
+          case 'error':
+            console.warn(
+              `Frigate Events Card: WebRTC stream error (${event.code}): ${event.message}`
+            );
+            this._teardownWebRTC(false);
+            if (allowAudio) {
+              console.info('Frigate Events Card: Retrying WebRTC with video-only...');
+              this._startWebRTC(false);
+              return;
+            }
+            this._liveViewError = event.message || 'Camera stream unavailable';
+            break;
+        }
+      };
+
+      const subscribeOffer = (type: 'camera/webrtc/offer' | 'camera/web_rtc_offer') =>
+        this.hass!.connection.subscribeMessage<HAWebRtcEvent>(
+          handleOfferEvent,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          { type, entity_id: entity, offer: sdpOffer } as any
+        );
+
+      let unsub: () => void;
+      try {
+        unsub = await subscribeOffer('camera/webrtc/offer');
+      } catch (offerErr: any) {
+        const offerMsg = String(offerErr?.message ?? '');
+        if (offerErr?.code === 'unknown_command' || offerMsg.toLowerCase().includes('unknown command')) {
+          usingLegacyProtocol = true;
+          this._liveViewLegacyProtocol = true;
+          unsub = await subscribeOffer('camera/web_rtc_offer');
+        } else {
+          throw offerErr;
+        }
+      }
+
+      if (!this.isConnected || this._peerConnection !== pc) {
+        unsub();
+        if (this._peerConnection === pc) {
+          this._teardownWebRTC(true);
+        } else {
+          pc.close();
+        }
+        return;
+      }
+      this._liveViewUnsub = unsub;
 
       // --- Monitor for connection failure and 24/7 self-healing recovery ---
       this._setupWebRTCMonitoring(pc);
 
     } catch (e: any) {
+      if (!this.isConnected || connectSeq !== this._webrtcConnectSeq || (activePc && this._peerConnection !== activePc)) {
+        activePc?.close();
+        return;
+      }
       this._teardownWebRTC(false);
       if (allowAudio) {
         console.info('Frigate Events Card: Retrying WebRTC with video-only...');
@@ -876,7 +981,7 @@ export class FrigateEventsCard extends LitElement {
       }
       let msg = e?.message || (typeof e === 'object' ? JSON.stringify(e) : String(e));
       if (e?.code === 'unknown_command' || msg.toLowerCase().includes('unknown command')) {
-        msg = 'HA WebRTC protocol (camera/web_rtc_offer) not supported for this entity. Fix WebRTC Camera integration in HA or set go2rtc_url in card config.';
+        msg = 'HA WebRTC protocol (camera/webrtc/offer) not supported for this entity. Fix WebRTC Camera integration in HA or set go2rtc_url in card config.';
       }
       console.error('Frigate Events Card: Failed to start WebRTC session:', msg);
       this._liveViewError = `Failed to start: ${msg}`;
@@ -1061,8 +1166,9 @@ export class FrigateEventsCard extends LitElement {
 
   /**
    * Close the WebRTC peer connection and free all associated resources.
-   * Sends the close_webrtc_session command to HA so the server-side
-   * session is also released. Safe to call multiple times.
+   * Unsubscribing from camera/webrtc/offer releases the session on HA 2024.11+;
+   * legacy HA < 2024.11 sessions also send camera/close_webrtc_session.
+   * Safe to call multiple times.
    *
    * @param clearVideo When true (default), detaches srcObject from the <video>
    *   element to release the hardware decoder immediately. Pass false during
@@ -1070,6 +1176,7 @@ export class FrigateEventsCard extends LitElement {
    *   stream's ontrack fires.
    */
   private _teardownWebRTC(clearVideo = true): void {
+    this._webrtcConnectSeq++;
     if (this._statsInterval) {
       clearInterval(this._statsInterval);
       this._statsInterval = undefined;
@@ -1094,15 +1201,18 @@ export class FrigateEventsCard extends LitElement {
       this._liveViewUnsub = undefined;
     }
 
-    // Tell HA to release the server-side WebRTC session
-    if (this._liveViewSessionId && this.hass) {
-      this.hass.callWS({
-        type: 'camera/close_webrtc_session',
-        session_id: this._liveViewSessionId,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any).catch(() => {});
+    // Legacy HA < 2024.11 expects an explicit close command; newer HA closes on unsubscribe.
+    if (this._liveViewSessionId) {
+      if (this._liveViewLegacyProtocol && this.hass) {
+        this.hass.callWS({
+          type: 'camera/close_webrtc_session',
+          session_id: this._liveViewSessionId,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        } as any).catch(() => {});
+      }
       this._liveViewSessionId = undefined;
     }
+    this._liveViewLegacyProtocol = false;
 
     // Stop all tracks on the previous stream
     if (this._remoteStream) {
@@ -1531,7 +1641,8 @@ export class FrigateEventsCard extends LitElement {
 
     const configuredWindow = Number(this._config.dedupe_window_seconds ?? 5);
     if (!Number.isFinite(configuredWindow) || configuredWindow < 0) return events;
-    const windowMs = configuredWindow * 1000;
+    // Frigate event.start_time is Unix epoch seconds, matching configuredWindow directly.
+    const windowSeconds = configuredWindow;
 
     const ordered = [...events].sort((a, b) => (a.start_time || 0) - (b.start_time || 0));
     const lastKeptStart = new Map<string, number>();
@@ -1541,7 +1652,7 @@ export class FrigateEventsCard extends LitElement {
       const key = `${event.camera}\u0000${event.label}`;
       const start = event.start_time || 0;
       const previousStart = lastKeptStart.get(key);
-      if (previousStart !== undefined && start - previousStart <= windowMs) {
+      if (previousStart !== undefined && start - previousStart <= windowSeconds) {
         continue;
       }
       lastKeptStart.set(key, start);
@@ -2271,7 +2382,9 @@ export class FrigateEventsCard extends LitElement {
         --mm-accent: var(--primary-color, #0a84ff);
         --mm-warn: #ff9f0a;
         --mm-danger: var(--error-color, #ff453a);
+        --mm-fill: rgba(128, 128, 128, 0.13);
         --mm-fill: color-mix(in srgb, var(--mm-text) 7%, transparent);
+        --mm-fill-hover: rgba(128, 128, 128, 0.2);
         --mm-fill-hover: color-mix(in srgb, var(--mm-text) 12%, transparent);
       }
 
@@ -2289,8 +2402,8 @@ export class FrigateEventsCard extends LitElement {
       }
 
       .frigate-mask-manager-modal .frigate-events-modal-close {
-        top: 12px;
-        right: 12px;
+        position: static;
+        flex-shrink: 0;
         width: 32px;
         height: 32px;
         background: var(--mm-fill);
@@ -2305,10 +2418,48 @@ export class FrigateEventsCard extends LitElement {
 
       .mask-manager-header {
         display: flex;
-        align-items: baseline;
-        gap: 8px;
+        align-items: center;
+        gap: 12px;
         flex-shrink: 0;
-        padding: 20px 56px 12px 24px;
+        padding: 16px 16px 12px 24px;
+      }
+
+      .mask-manager-heading {
+        display: flex;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 2px 8px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .mask-back-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px;
+        height: 32px;
+        margin-left: -8px;
+        padding: 0;
+        border: none;
+        border-radius: 50%;
+        background: var(--mm-fill);
+        color: var(--mm-text-2);
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.15s ease, color 0.15s ease;
+      }
+
+      .mask-back-btn:hover {
+        background: var(--mm-fill-hover);
+        color: var(--mm-text);
+      }
+
+      .mask-back-btn svg {
+        width: 20px;
+        height: 20px;
+        fill: currentColor;
+        display: block;
       }
 
       .mask-manager-title {
@@ -2324,24 +2475,69 @@ export class FrigateEventsCard extends LitElement {
         color: var(--mm-text-2);
       }
 
+      .mask-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+
+      .mask-add-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 32px;
+        padding: 0 12px 0 9px;
+        font-size: 13px;
+        font-weight: 500;
+        font-family: inherit;
+        line-height: 1;
+        color: var(--mm-text);
+        background: var(--mm-fill);
+        border: none;
+        border-radius: 999px;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
+      }
+
+      .mask-add-btn:hover {
+        background: var(--mm-fill-hover);
+      }
+
+      .mask-add-btn svg {
+        width: 15px;
+        height: 15px;
+        fill: currentColor;
+        opacity: 0.78;
+        flex-shrink: 0;
+      }
+
       .mask-clean-expired-btn {
-        margin-left: auto;
-        margin-right: 8px;
-        padding: 4px 10px;
+        display: inline-flex;
+        align-items: center;
+        height: 32px;
+        padding: 0 12px;
         font-size: 12px;
         font-weight: 500;
         font-family: inherit;
-        color: #ff9800;
-        background: rgba(255, 152, 0, 0.12);
-        border: 1px solid rgba(255, 152, 0, 0.35);
-        border-radius: 6px;
+        line-height: 1;
+        color: var(--mm-warn);
+        background: rgba(255, 159, 10, 0.12);
+        background: color-mix(in srgb, var(--mm-warn) 12%, transparent);
+        border: 1px solid rgba(255, 159, 10, 0.35);
+        border: 1px solid color-mix(in srgb, var(--mm-warn) 35%, transparent);
+        border-radius: 999px;
+        white-space: nowrap;
         cursor: pointer;
-        transition: all 0.15s ease;
+        transition: background 0.15s ease, border-color 0.15s ease;
       }
 
       .mask-clean-expired-btn:hover:not(:disabled) {
-        background: rgba(255, 152, 0, 0.22);
-        border-color: rgba(255, 152, 0, 0.6);
+        background: rgba(255, 159, 10, 0.22);
+        background: color-mix(in srgb, var(--mm-warn) 22%, transparent);
+        border-color: rgba(255, 159, 10, 0.6);
+        border-color: color-mix(in srgb, var(--mm-warn) 60%, transparent);
       }
 
       .mask-clean-expired-btn:disabled {
@@ -2466,7 +2662,11 @@ export class FrigateEventsCard extends LitElement {
       .mask-edit-cancel:focus-visible,
       .mask-edit-size-btn:focus-visible,
       .mask-text-btn:focus-visible,
-      .mask-filter-tab:focus-visible {
+      .mask-filter-tab:focus-visible,
+      .mask-add-btn:focus-visible,
+      .mask-back-btn:focus-visible,
+      .mask-clean-expired-btn:focus-visible,
+      .frigate-mask-manager-modal .frigate-events-modal-close:focus-visible {
         outline: 2px solid var(--mm-accent);
         outline-offset: 2px;
       }
@@ -2824,6 +3024,7 @@ export class FrigateEventsCard extends LitElement {
         border: none;
         border-radius: 8px;
         cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
       }
 
       .mask-edit-size-btn:hover {
@@ -2838,6 +3039,8 @@ export class FrigateEventsCard extends LitElement {
       }
 
       .mask-edit-input {
+        width: 100%;
+        box-sizing: border-box;
         min-height: 36px;
         padding: 0 12px;
         font-size: 14px;
@@ -2847,6 +3050,7 @@ export class FrigateEventsCard extends LitElement {
         border: 1px solid var(--mm-line);
         border-radius: 8px;
         outline: none;
+        transition: border-color 0.15s ease;
       }
 
       .mask-edit-input:focus {
@@ -2878,6 +3082,7 @@ export class FrigateEventsCard extends LitElement {
         border: none;
         border-radius: 8px;
         cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
       }
 
       .mask-edit-cancel:hover {
@@ -2896,6 +3101,7 @@ export class FrigateEventsCard extends LitElement {
         border: none;
         border-radius: 8px;
         cursor: pointer;
+        transition: filter 0.15s ease;
       }
 
       .mask-edit-save:hover {
@@ -2905,6 +3111,61 @@ export class FrigateEventsCard extends LitElement {
       .mask-edit-save:disabled {
         opacity: 0.5;
         cursor: default;
+      }
+
+      .mask-create-panel {
+        padding: 4px 16px 4px;
+      }
+
+      .mask-create-meta {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 4px 12px;
+      }
+
+      .mask-create-drag-hint {
+        color: var(--mm-text-2);
+        opacity: 0.8;
+      }
+
+      .mask-create-footer {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 16px 12px;
+        margin-top: 16px;
+      }
+
+      .mask-create-footer .mask-duration {
+        align-items: flex-start;
+        max-width: 100%;
+      }
+
+      .mask-create-footer .mask-segmented {
+        max-width: 100%;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+
+      .mask-create-footer .mask-segmented::-webkit-scrollbar {
+        display: none;
+      }
+
+      .mask-create-footer .mask-seg-btn {
+        white-space: nowrap;
+      }
+
+      .mask-create-footer .mask-edit-actions {
+        margin-top: 0;
+        margin-left: auto;
+      }
+
+      .mask-create-footer .mask-edit-cancel,
+      .mask-create-footer .mask-edit-save {
+        min-height: 36px;
       }
 
       .mask-pending-section {
@@ -2969,9 +3230,28 @@ export class FrigateEventsCard extends LitElement {
         .mask-edit-input {
           min-height: 44px;
         }
+        .mask-add-btn,
+        .mask-clean-expired-btn {
+          height: 36px;
+        }
+        .mask-back-btn,
+        .frigate-mask-manager-modal .frigate-events-modal-close {
+          width: 36px;
+          height: 36px;
+        }
       }
 
       @media (max-width: 420px) {
+        .mask-manager-header {
+          padding: 14px 16px 10px 16px;
+          gap: 8px;
+        }
+        .mask-manager-title {
+          font-size: 18px;
+        }
+        .mask-create-panel {
+          padding: 4px 8px 4px;
+        }
         .mask-thumb {
           flex-basis: 96px;
           width: 96px;
@@ -2982,7 +3262,14 @@ export class FrigateEventsCard extends LitElement {
         .mask-row,
         .mask-row-chevron,
         .mask-seg-btn,
-        .mask-chip {
+        .mask-chip,
+        .mask-add-btn,
+        .mask-back-btn,
+        .mask-clean-expired-btn,
+        .mask-edit-size-btn,
+        .mask-edit-cancel,
+        .mask-edit-save,
+        .mask-edit-input {
           transition: none;
         }
       }
@@ -5707,6 +5994,27 @@ export class FrigateEventsCard extends LitElement {
     return 24;
   }
 
+  private _supportsRestartReport(): boolean {
+    return this._getTemporaryMaskSensor(this.hass?.states)?.attributes?.supports_restart_report === true;
+  }
+
+  private async _callAddMask(payload: Record<string, unknown>): Promise<boolean | undefined> {
+    if (!this.hass?.callService) return undefined;
+    const canReport = this._supportsRestartReport();
+    const result = await this.hass.callService(
+      'frigate_temp_mask',
+      'add_mask',
+      payload,
+      undefined,
+      true,
+      canReport
+    );
+    const restarted = result && typeof result === 'object' && 'response' in result
+      ? result.response?.restarted
+      : undefined;
+    return typeof restarted === 'boolean' ? restarted : undefined;
+  }
+
   private async _executeTempMaskToggle(event: FrigateEvent): Promise<boolean> {
     if (!this.hass) return false;
     const maskId = event.id.includes('-') ? event.id.split('-')[0] : event.id;
@@ -5747,7 +6055,7 @@ export class FrigateEventsCard extends LitElement {
         const durationHours = this._getMaskDurationHours();
         if (!this.hass.callService) throw new Error('Home Assistant service calls are unavailable');
         const eventBox = event.data?.box || event.data?.snapshot?.box || event.box;
-        await this.hass.callService('frigate_temp_mask', 'add_mask', {
+        const restarted = await this._callAddMask({
           camera: event.camera,
           event_id: event.id,
           mask_id: maskId,
@@ -5757,7 +6065,7 @@ export class FrigateEventsCard extends LitElement {
         });
         this._localPendingMasks = [];
         this.dispatchEvent(new CustomEvent('hass-notification', {
-          detail: { message: toggleDynamic
+          detail: { message: restarted === false
             ? `Mask applied.`
             : `Mask applied. Frigate is restarting.` },
           bubbles: true,
@@ -5781,10 +6089,11 @@ export class FrigateEventsCard extends LitElement {
   private async _executeChangeMaskDuration(event: FrigateEvent, durationHours: number): Promise<void> {
     if (!this.hass) return;
     const maskId = event.id.includes('-') ? event.id.split('-')[0] : event.id;
+    let restarted: boolean | undefined;
     try {
       if (this.hass.callService) {
         try {
-          await this.hass.callService('frigate_temp_mask', 'add_mask', {
+          restarted = await this._callAddMask({
             camera: event.camera,
             event_id: event.id,
             mask_id: maskId,
@@ -5804,7 +6113,9 @@ export class FrigateEventsCard extends LitElement {
       const durationText = this._formatMaskDurationChoice(durationHours);
 
       this.dispatchEvent(new CustomEvent('hass-notification', {
-        detail: { message: `Mask duration: ${durationText}.` },
+        detail: { message: restarted === true
+          ? `Mask duration: ${durationText}. Frigate is restarting.`
+          : `Mask duration: ${durationText}.` },
         bubbles: true,
         composed: true,
       }));
@@ -5940,7 +6251,7 @@ export class FrigateEventsCard extends LitElement {
       ` : ''}
       <button class="frigate-events-context-item" data-action="open-mask-manager">
         <svg viewBox="0 0 24 24"><path d="M2,2H8V4H16V2H22V8H20V16H22V22H16V20H8V22H2V16H4V8H2V2M4,4V6H6V4H4M18,4V6H20V4H18M20,18V20H18V18H20M4,18V20H6V18H4M8,6V8H6V16H8V18H16V16H18V8H16V6H8M9,9H15V15H9V9Z"/></svg>
-        <span>Manage Temp Masks</span>
+        <span>Manage Masks</span>
       </button>
       ${hasTempMaskIntegration ? `
       <div class="frigate-events-context-separator"></div>
@@ -6155,7 +6466,7 @@ export class FrigateEventsCard extends LitElement {
       ${hasTempMaskIntegration ? `
       <button class="frigate-events-context-item" data-action="open-mask-manager">
         <svg viewBox="0 0 24 24"><path d="M2,2H8V4H16V2H22V8H20V16H22V22H16V20H8V22H2V16H4V8H2V2M4,4V6H6V4H4M18,4V6H20V4H18M20,18V20H18V18H20M4,18V20H6V18H4M8,6V8H6V16H8V18H16V16H18V8H16V6H8M9,9H15V15H9V9Z"/></svg>
-        <span>Manage Temp Masks</span>
+        <span>Manage Masks</span>
       </button>
       ` : ''}
     `;
@@ -6287,6 +6598,12 @@ export class FrigateEventsCard extends LitElement {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (this._maskCreating && this._maskManagerContainer) {
+          this._maskCreating = false;
+          this._maskCreatePoly = '';
+          this._renderMaskManagerContent(this._maskManagerContainer);
+          return;
+        }
         this._removeMaskManagerModal();
         window.removeEventListener('keydown', onKeyDown);
       }
@@ -6351,11 +6668,15 @@ export class FrigateEventsCard extends LitElement {
     const sensor = this._getTemporaryMaskSensor(this.hass?.states);
     const activeMasks = Array.isArray(sensor?.attributes?.masks) ? sensor.attributes.masks : [];
     const pendingMasks = Array.isArray(sensor?.attributes?.pending_restart_masks) ? sensor.attributes.pending_restart_masks : [];
-    const cameras = Array.from(new Set(
-      [...activeMasks, ...pendingMasks]
+    const cameras = Array.from(new Set([
+      ...[...activeMasks, ...pendingMasks]
         .map((mask: any) => mask?.camera)
-        .filter((camera: unknown): camera is string => typeof camera === 'string' && camera.length > 0)
-    ));
+        .filter((camera: unknown): camera is string => typeof camera === 'string' && camera.length > 0),
+      // The New mask panel needs a snapshot for every camera the user can
+      // pick from, not just cameras that already have a mask.
+      ...(this._maskCreating ? this._getAvailableCameras() : []),
+      ...(this._maskCreating && this._maskCreateCamera ? [this._maskCreateCamera] : []),
+    ]));
     if (cameras.length === 0) return;
 
     const token = ++this._maskManagerSnapshotToken;
@@ -6425,6 +6746,8 @@ export class FrigateEventsCard extends LitElement {
       this._maskManagerContainer = undefined;
       this._maskManagerExpandedId = undefined;
       this._maskEditingId = undefined;
+      this._maskCreating = false;
+      this._maskCreatePoly = '';
     }
     if (this._maskManagerTimer) {
       clearInterval(this._maskManagerTimer);
@@ -6628,7 +6951,97 @@ export class FrigateEventsCard extends LitElement {
     return { polyPts, posName, maskW, maskH, viewBoxW, viewBoxH, cropRegion };
   }
 
+  /**
+   * Dedicated "New mask" view. The polygon is a plain rectangle to start with;
+   * the shared drag handlers in the mask manager move its fill, edges and
+   * vertices just like an existing mask, so users can shape it over the live
+   * snapshot before saving.
+   */
+  private _buildMaskCreatePanel(camera: string, presets: Array<{ hours: number; label: string }>): string {
+    const defaultPoly = '0.3,0.35,0.7,0.35,0.7,0.65,0.3,0.65';
+    const poly = this._maskCreatePoly || defaultPoly;
+    const parsed = this._parseMaskPolygonNormalized({ polygon: poly, width: 1920, height: 1080 });
+    if (parsed.pts.length === 0) return '';
+    const vw = parsed.viewBoxW;
+    const vh = parsed.viewBoxH;
+    const normPoly = this._formatNormalizedPolygon(parsed.pts);
+    const dispPts = parsed.pts.map(p => `${p.x * vw},${p.y * vh}`).join(' ');
+    const handleR = Math.max(14, Math.round(Math.max(vw, vh) * 0.012));
+    const handles = parsed.pts.map((p, i) =>
+      `<circle class="mask-edit-handle" data-edit-handle="${i}" cx="${p.x * vw}" cy="${p.y * vh}" r="${handleR}" />`
+    ).join('');
+    const edgeHits = parsed.pts.map((p, i) => {
+      const q = parsed.pts[(i + 1) % parsed.pts.length];
+      const dx = Math.abs(q.x - p.x);
+      const dy = Math.abs(q.y - p.y);
+      const cursor = dx < dy * 0.5 ? 'ew-resize' : (dy < dx * 0.5 ? 'ns-resize' : 'move');
+      return `<line class="mask-edit-edge" data-edit-edge="${i}" x1="${p.x * vw}" y1="${p.y * vh}" x2="${q.x * vw}" y2="${q.y * vh}" style="cursor:${cursor}" />`;
+    }).join('');
+    const xs = parsed.pts.map(p => p.x);
+    const ys = parsed.pts.map(p => p.y);
+    const coversText = `Covers ${Math.round((Math.max(...xs) - Math.min(...xs)) * vw)} × ${Math.round((Math.max(...ys) - Math.min(...ys)) * vh)} px`;
+
+    const frigateBase = this._config?.frigate_url ? this._config.frigate_url.replace(/\/+$/, '') : '';
+    const snapshotUrl = camera
+      ? (this._maskManagerSnapshotUrls.get(camera)
+        || (frigateBase ? `${frigateBase}/api/${encodeURIComponent(camera)}/latest.jpg` : ''))
+      : '';
+
+    return `
+      <div class="mask-create-panel" data-create-panel data-edit-panel="__new__" data-norm-poly="${escapeHtml(normPoly)}" data-orig-poly="${escapeHtml(normPoly)}" data-viewbox-w="${vw}" data-viewbox-h="${vh}" data-label="${escapeHtml(this._maskCreateLabel)}">
+        <div class="mask-edit-preview" data-edit-preview>
+          ${snapshotUrl ? `<img src="${escapeHtml(snapshotUrl)}" alt="" loading="lazy" onerror="this.style.display='none'" />` : ''}
+          <svg data-edit-svg viewBox="0 0 ${vw} ${vh}" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <polygon points="${escapeHtml(dispPts)}" class="mask-edit-poly" data-edit-poly vector-effect="non-scaling-stroke" />
+            ${edgeHits}
+            ${handles}
+          </svg>
+        </div>
+        <div class="mask-edit-meta mask-create-meta">
+          <span data-edit-covers>${escapeHtml(coversText)}</span>
+          <span class="mask-create-drag-hint">Drag corners or edges to shape</span>
+        </div>
+        <div class="mask-edit-row" role="group" aria-label="Adjust mask size">
+          <button type="button" class="mask-edit-size-btn" data-action="edit-shrink" data-mask-id="__new__">Shrink −10%</button>
+          <button type="button" class="mask-edit-size-btn" data-action="edit-expand" data-mask-id="__new__">Expand +10%</button>
+          <button type="button" class="mask-edit-size-btn" data-action="edit-reset" data-mask-id="__new__">Reset</button>
+        </div>
+        <div class="mask-edit-label-row">
+          <span class="mask-control-label">Label</span>
+          <input type="text" class="mask-edit-input" data-create-label maxlength="64" placeholder="person, dog" aria-label="Labels for the new mask" value="${escapeHtml(this._maskCreateLabel)}" />
+          <span class="mask-edit-hint">Comma-separated labels, or leave blank for all objects.</span>
+        </div>
+        <div class="mask-create-footer">
+          <div class="mask-duration" role="group" aria-label="Keep this mask for">
+            <span class="mask-control-label">Keep for</span>
+            <div class="mask-segmented">
+              ${presets.map(p => `
+                <button type="button" class="mask-seg-btn ${p.hours === this._maskCreateDurationHours ? 'active' : ''}" data-create-duration="${p.hours}">${p.label}</button>
+              `).join('')}
+            </div>
+          </div>
+          <div class="mask-edit-actions">
+            <button type="button" class="mask-edit-cancel" data-action="create-mask-cancel">Cancel</button>
+            <button type="button" class="mask-edit-save" data-action="create-mask-save" ${camera && parsed.pts.length > 0 ? '' : 'disabled'}>Add mask</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   private _renderMaskManagerContent(container: HTMLElement): void {
+    // A snapshot refresh or timer can re-render while the New mask panel is
+    // open. Pick up the in-progress shape and label first so they survive.
+    if (this._maskCreating) {
+      const currentCreatePanel = container.querySelector('[data-create-panel]');
+      if (currentCreatePanel) {
+        const poly = currentCreatePanel.getAttribute('data-norm-poly');
+        if (poly) this._maskCreatePoly = poly;
+        const labelInput = currentCreatePanel.querySelector('[data-create-label]') as HTMLInputElement | null;
+        if (labelInput) this._maskCreateLabel = labelInput.value;
+      }
+    }
+
     const rawMasks = (this._getTemporaryMaskSensor(this.hass?.states)?.attributes?.masks as any[]) || [];
     const activeMasks = Array.isArray(rawMasks) ? rawMasks : [];
     const totalCount = activeMasks.length;
@@ -6654,6 +7067,15 @@ export class FrigateEventsCard extends LitElement {
     const allCams = [...activeMasks.map((m: any) => m.camera), ...pendingMasks.map((m: any) => m.camera)].filter(Boolean);
     const cameras = Array.from(new Set(allCams));
     const filterCamera = this._maskManagerSelectedCamera || 'all';
+    const createCameras = this._getAvailableCameras();
+    cameras.forEach(cam => {
+      if (!createCameras.includes(cam)) createCameras.push(cam);
+    });
+    const canCreateMask = this._config?.show_temp_mask !== false
+      && !!this.hass?.services?.['frigate_temp_mask']?.['add_mask'];
+    if (this._maskCreating && createCameras.length > 0 && !createCameras.includes(this._maskCreateCamera)) {
+      this._maskCreateCamera = createCameras[0];
+    }
 
     const filteredMasks = filterCamera === 'all'
       ? activeMasks
@@ -6677,6 +7099,13 @@ export class FrigateEventsCard extends LitElement {
       { hours: -1, label: 'No expiry' },
     ];
     const allPresets = [...primaryPresets, ...morePresets];
+    const createPresets = [
+      { hours: 1, label: '1h' },
+      { hours: 8, label: '8h' },
+      { hours: 24, label: '24h' },
+      { hours: 168, label: '7d' },
+      { hours: -1, label: 'No expiry' },
+    ];
 
     // Keep the list scroll position across re-renders (timers, duration changes, snapshots).
     const previousScroll = container.querySelector<HTMLElement>('.mask-manager-body')?.scrollTop ?? 0;
@@ -6915,23 +7344,58 @@ export class FrigateEventsCard extends LitElement {
       ? `${activeNonExpiredCount} active · ${expiredMasks.length} expired`
       : `${totalCount} active`;
 
+    const activeCreateCamera = this._maskCreateCamera || createCameras[0] || '';
+
     container.innerHTML = `
       <div class="frigate-events-modal-backdrop" data-action="close"></div>
-      <div class="frigate-events-modal-content" role="dialog" aria-modal="true" aria-label="Temporary masks">
+      <div class="frigate-events-modal-content" role="dialog" aria-modal="true" aria-label="${this._maskCreating ? 'New mask' : 'Manage masks'}">
         <div class="mask-manager-header">
-          <h2 class="mask-manager-title">Temporary masks</h2>
-          <span class="mask-manager-count">${countLabel}</span>
-          ${expiredMasks.length > 0 ? `
-            <button type="button" class="mask-clean-expired-btn" data-action="prune-expired" title="Remove expired temporary masks from Frigate">
-              Prune expired (${expiredMasks.length})
+          ${this._maskCreating ? `
+            <button type="button" class="mask-back-btn" data-action="create-mask-cancel" title="Back to masks" aria-label="Back to masks">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
             </button>
-          ` : ''}
-          <button class="frigate-events-modal-close" data-action="close" title="Close" aria-label="Close">
-            <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
-          </button>
+            <div class="mask-manager-heading">
+              <h2 class="mask-manager-title">New mask</h2>
+              ${createCameras.length === 1 ? `<span class="mask-manager-count" data-safe-text="${escapeHtml(this._formatCameraName(createCameras[0]))}"></span>` : ''}
+            </div>
+            <div class="mask-header-actions">
+              <button class="frigate-events-modal-close" data-action="close" title="Close" aria-label="Close">
+                <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+              </button>
+            </div>
+          ` : `
+            <div class="mask-manager-heading">
+              <h2 class="mask-manager-title">Manage Masks</h2>
+              <span class="mask-manager-count">${countLabel}</span>
+            </div>
+            <div class="mask-header-actions">
+              ${expiredMasks.length > 0 ? `
+                <button type="button" class="mask-clean-expired-btn" data-action="prune-expired" title="Remove expired temporary masks from Frigate">
+                  Prune expired (${expiredMasks.length})
+                </button>
+              ` : ''}
+              ${canCreateMask ? `
+                <button type="button" class="mask-add-btn" data-action="add-mask" title="Create a new temporary mask">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z"/></svg>
+                  Add mask
+                </button>
+              ` : ''}
+              <button class="frigate-events-modal-close" data-action="close" title="Close" aria-label="Close">
+                <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+              </button>
+            </div>
+          `}
         </div>
 
-        ${cameras.length > 1 ? `
+        ${this._maskCreating ? (createCameras.length > 1 ? `
+          <div class="mask-filter-tabs" role="tablist" aria-label="Camera for the new mask">
+            ${createCameras.map(cam => `
+              <button type="button" role="tab" aria-selected="${cam === activeCreateCamera}" class="mask-filter-tab ${cam === activeCreateCamera ? 'active' : ''}" data-create-camera="${escapeHtml(cam)}">
+                <span data-safe-text="${escapeHtml(this._formatCameraName(cam))}"></span>
+              </button>
+            `).join('')}
+          </div>
+        ` : '') : (cameras.length > 1 ? `
           <div class="mask-filter-tabs" role="tablist">
             <button type="button" role="tab" aria-selected="${filterCamera === 'all'}" class="mask-filter-tab ${filterCamera === 'all' ? 'active' : ''}" data-camera-filter="all">
               All <span class="mask-filter-count">${activeMasks.length + pendingMasks.length}</span>
@@ -6946,33 +7410,40 @@ export class FrigateEventsCard extends LitElement {
               `;
             }).join('')}
           </div>
-        ` : ''}
+        ` : '')}
 
         <div class="mask-manager-body">
-          ${filteredMasks.length === 0 && filteredPending.length === 0 ? `
+          ${this._maskCreating ? (createCameras.length > 0 ? this._buildMaskCreatePanel(activeCreateCamera, createPresets) : `
             <div class="mask-empty-state">
-              <h4>Nothing is being ignored</h4>
-              <p>Right-click an event thumbnail to ignore a recurring false detection, or use the action button on a mobile notification.</p>
+              <h4>No cameras available</h4>
+              <p>Add a camera or load recent events before creating a mask.</p>
             </div>
-          ` : ''}
-
-          ${filteredMasks.length > 0 ? `
-            <div class="mask-list">
-              ${filteredMasks.map(buildActiveRow).join('')}
-            </div>
-          ` : ''}
-
-          ${filteredPending.length > 0 ? `
-            <div class="mask-pending-section">
-              <div class="mask-section-heading">
-                <span>Waiting for Frigate restart</span>
-                ${filteredPending.length > 1 ? `<button type="button" class="mask-text-btn" data-action="dismiss-all-pending">Dismiss all</button>` : ''}
+          `) : `
+            ${filteredMasks.length === 0 && filteredPending.length === 0 ? `
+              <div class="mask-empty-state">
+                <h4>Nothing is being ignored</h4>
+                <p>Use Add mask to block a fixed false detection, right-click an event thumbnail to ignore a recurring one, or use the action button on a mobile notification.</p>
               </div>
+            ` : ''}
+
+            ${filteredMasks.length > 0 ? `
               <div class="mask-list">
-                ${filteredPending.map(buildPendingRow).join('')}
+                ${filteredMasks.map(buildActiveRow).join('')}
               </div>
-            </div>
-          ` : ''}
+            ` : ''}
+
+            ${filteredPending.length > 0 ? `
+              <div class="mask-pending-section">
+                <div class="mask-section-heading">
+                  <span>Waiting for Frigate restart</span>
+                  ${filteredPending.length > 1 ? `<button type="button" class="mask-text-btn" data-action="dismiss-all-pending">Dismiss all</button>` : ''}
+                </div>
+                <div class="mask-list">
+                  ${filteredPending.map(buildPendingRow).join('')}
+                </div>
+              </div>
+            ` : ''}
+          `}
         </div>
       </div>
     `;
@@ -6993,6 +7464,85 @@ export class FrigateEventsCard extends LitElement {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         this._removeMaskManagerModal();
+      });
+    });
+
+    container.querySelectorAll('[data-action="add-mask"]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._maskCreating = !this._maskCreating;
+        if (this._maskCreating) {
+          this._maskCreateCamera = filterCamera !== 'all' && createCameras.includes(filterCamera)
+            ? filterCamera
+            : (createCameras[0] || '');
+          this._maskCreatePoly = '';
+          this._maskCreateLabel = 'person';
+          this._maskCreateDurationHours = 24;
+        } else {
+          this._maskCreatePoly = '';
+        }
+        this._renderMaskManagerContent(container);
+        if (this._maskCreating) {
+          const body = container.querySelector<HTMLElement>('.mask-manager-body');
+          if (body) body.scrollTop = 0;
+          void this._refreshMaskManagerSnapshots();
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-action="create-mask-cancel"]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._maskCreating = false;
+        this._maskCreatePoly = '';
+        this._renderMaskManagerContent(container);
+      });
+    });
+
+    container.querySelectorAll('[data-action="create-mask-save"]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const panel = container.querySelector('[data-create-panel]') as HTMLElement | null;
+        if (!panel) return;
+        const camera = (container.querySelector('[data-create-camera].active') as HTMLElement | null)
+          ?.getAttribute('data-create-camera')
+          || this._maskCreateCamera;
+        const polygon = panel.getAttribute('data-norm-poly') || '';
+        const label = ((panel.querySelector('[data-create-label]') as HTMLInputElement | null)?.value || '').trim();
+        await this._executeCreateMask(camera, polygon, label, this._maskCreateDurationHours);
+      });
+    });
+
+    container.querySelectorAll('[data-create-camera]').forEach(cameraBtn => {
+      cameraBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const panel = container.querySelector('[data-create-panel]');
+        if (panel) {
+          const poly = panel.getAttribute('data-norm-poly');
+          if (poly) this._maskCreatePoly = poly;
+          const labelInput = panel.querySelector('[data-create-label]') as HTMLInputElement | null;
+          if (labelInput) this._maskCreateLabel = labelInput.value;
+        }
+        const cam = (cameraBtn as HTMLElement).getAttribute('data-create-camera') || '';
+        if (!cam) return;
+        this._maskCreateCamera = cam;
+        this._renderMaskManagerContent(container);
+        void this._refreshMaskManagerSnapshots();
+      });
+    });
+
+    container.querySelectorAll('[data-create-label]').forEach(input => {
+      input.addEventListener('input', (e) => {
+        this._maskCreateLabel = (e.target as HTMLInputElement).value;
+      });
+    });
+
+    container.querySelectorAll('[data-create-duration]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const hours = parseFloat((btn as HTMLElement).getAttribute('data-create-duration') || '24');
+        this._maskCreateDurationHours = isNaN(hours) ? 24 : hours;
+        this._renderMaskManagerContent(container);
       });
     });
 
@@ -7458,7 +8008,15 @@ export class FrigateEventsCard extends LitElement {
         const activeMasks = (this._getTemporaryMaskSensor(this.hass?.states)?.attributes?.masks as any[]) || [];
         const existing = activeMasks.find((m: any) => String(m.mask_id) === String(maskId));
         const durationHours = existing ? this._getCurrentMaskDurationHours(existing) : 24;
-        await this._executeEditMask(maskId, camera, eventId, newPolygon, newLabel, durationHours);
+        const originalPolygon = panel.getAttribute('data-orig-poly') || newPolygon;
+        const originalLabel = panel.getAttribute('data-label') || '';
+        const normalizeLabels = (value: string): string =>
+          (value || '').split(',').map(part => part.trim()).filter(Boolean).sort().join(',');
+        // Only a geometry or label change rewrites the Frigate config. A plain
+        // re-save keeps the existing mask and does not need a restart.
+        const restartNeeded = originalPolygon !== newPolygon
+          || normalizeLabels(originalLabel) !== normalizeLabels(newLabel);
+        await this._executeEditMask(maskId, camera, eventId, newPolygon, newLabel, durationHours, restartNeeded);
       });
     });
 
@@ -7473,6 +8031,12 @@ export class FrigateEventsCard extends LitElement {
       if (e.key === 'Escape' && this._maskEditingId) {
         e.stopPropagation();
         this._maskEditingId = undefined;
+        this._renderMaskManagerContent(container);
+      }
+      if (e.key === 'Escape' && this._maskCreating) {
+        e.stopPropagation();
+        this._maskCreating = false;
+        this._maskCreatePoly = '';
         this._renderMaskManagerContent(container);
       }
     };
@@ -7639,13 +8203,67 @@ export class FrigateEventsCard extends LitElement {
     }
   }
 
+  private async _executeCreateMask(
+    camera: string,
+    polygon: string,
+    label: string,
+    durationHours: number
+  ): Promise<void> {
+    if (!this.hass?.callService || !camera || !polygon) return;
+
+    const activeMasks = (this._getTemporaryMaskSensor(this.hass.states)?.attributes?.masks as any[]) || [];
+    const existingIds = new Set(activeMasks.map((mask: any) => String(mask.mask_id)));
+    let maskId = `manual-${Math.floor(Date.now() / 1000)}`;
+    let suffix = 1;
+    while (existingIds.has(maskId)) {
+      maskId = `manual-${Math.floor(Date.now() / 1000)}-${suffix++}`;
+    }
+
+    const saveBtn = this._maskManagerContainer?.querySelector('[data-action="create-mask-save"]') as HTMLButtonElement | null;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Adding…';
+    }
+
+    try {
+      const restarted = await this._callAddMask({
+        camera,
+        mask_id: maskId,
+        polygon,
+        label,
+        duration_hours: durationHours,
+      });
+      this._maskCreating = false;
+      this._maskCreatePoly = '';
+      this.dispatchEvent(new CustomEvent('hass-notification', {
+        detail: { message: restarted === false ? 'Mask added.' : 'Mask added. Frigate is restarting.' },
+        bubbles: true,
+        composed: true,
+      }));
+      this.requestUpdate();
+      this._removeMaskManagerModal();
+    } catch (err) {
+      console.error('Failed to add mask:', err);
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Add mask';
+      }
+      this.dispatchEvent(new CustomEvent('hass-notification', {
+        detail: { message: 'Could not add the mask.' },
+        bubbles: true,
+        composed: true,
+      }));
+    }
+  }
+
   private async _executeEditMask(
     maskId: string,
     camera: string,
     eventId: string,
     newPolygon: string,
     newLabel: string,
-    durationHours: number
+    durationHours: number,
+    restartNeeded: boolean
   ): Promise<void> {
     if (!this.hass) return;
     const key = String(maskId);
@@ -7672,16 +8290,16 @@ export class FrigateEventsCard extends LitElement {
         label: newLabel,
         duration_hours: durationHours,
       };
+      let reportedRestart: boolean | undefined;
       try {
-        await this.hass.callService('frigate_temp_mask', 'add_mask', payload);
+        reportedRestart = await this._callAddMask(payload);
       } catch {
         await this.hass.callService('shell_command', 'frigate_add_temp_mask', payload);
       }
       this._maskEditingId = undefined;
-      const sensorAttrs = this._getTemporaryMaskSensor(this.hass?.states)?.attributes;
-      const needsRestart = sensorAttrs?.supports_dynamic_toggle !== true;
+      const didRestart = reportedRestart ?? restartNeeded;
       this.dispatchEvent(new CustomEvent('hass-notification', {
-        detail: { message: needsRestart
+        detail: { message: didRestart
           ? 'Mask updated. Frigate is restarting.'
           : 'Mask updated.' },
         bubbles: true,
@@ -8011,6 +8629,36 @@ export class FrigateEventsCard extends LitElement {
     `;
   }
 
+  /**
+   * Config-only correction between footage and wall-clock timestamps.
+   * Accepts a number of seconds or a string with a unit: -3, '-3s', '+2.5s'.
+   * Negative values move the displayed time behind the footage.
+   */
+  private _getTimelineSyncOffsetSec(): number {
+    const raw = this._config?.timeline_sync_offset;
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) ? raw : 0;
+    }
+    if (typeof raw === 'string') {
+      const text = raw.trim().replace(/−/g, '-');
+      const match = text.match(/^([+-]?\d+(?:\.\d+)?)\s*s?$/i);
+      if (match) {
+        const value = Number(match[1]);
+        return Number.isFinite(value) ? value : 0;
+      }
+    }
+    return 0;
+  }
+
+  private _getDefaultTimelinePlaybackRate(): number {
+    const raw = this._config?.timeline_default_playback_rate;
+    if (raw === undefined || raw === null || raw === '') return 1;
+    const parsed = typeof raw === 'number'
+      ? raw
+      : Number(String(raw).trim().replace(/x$/i, ''));
+    return TIMELINE_PLAYBACK_SPEEDS.includes(parsed) ? parsed : 1;
+  }
+
   private _timelineControlsMarkup(windowMinutes: number, withHeadings = false): string {
     // Desktop keeps the quick jumps inside the picker; the compact/TV sheet
     // shows them directly so a jump stays one tap away.
@@ -8229,6 +8877,7 @@ export class FrigateEventsCard extends LitElement {
     container.dataset.timelineLayout = layoutMode;
     this._timelineContainer = container;
     this._isTimelineMuted = this._config?.muted !== false;
+    this._timelinePlaybackRate = this._getDefaultTimelinePlaybackRate();
 
     this._renderTimelineContent(container);
 
@@ -8583,6 +9232,7 @@ export class FrigateEventsCard extends LitElement {
     this._timelinePendingSeekUntil = 0;
     this._isAdvancingTimeline = false;
     this._clearTimelineSpeedInterval();
+    this._timelinePlaybackRate = this._getDefaultTimelinePlaybackRate();
     if (this._timelineLoadingTimeout) {
       clearTimeout(this._timelineLoadingTimeout);
       this._timelineLoadingTimeout = undefined;
@@ -8756,8 +9406,11 @@ export class FrigateEventsCard extends LitElement {
   private _wallClockToVideoOffset(targetTs: number): number {
     const vodStart = this._timelineVodStartTs || this._timelineStartTs;
     const vodEnd = this._timelineVodEndTs || this._timelineEndTs;
+    // Undo the user's timestamp sync so a requested wall-clock time lands on
+    // the frame that actually shows it.
+    const adjustedTs = targetTs - this._getTimelineSyncOffsetSec();
     if (!this._timelineRecordings.length) {
-      return Math.max(0, targetTs - vodStart);
+      return Math.max(0, adjustedTs - vodStart);
     }
     let videoSeconds = 0;
     for (const rec of this._timelineRecordings) {
@@ -8765,10 +9418,10 @@ export class FrigateEventsCard extends LitElement {
       const recEnd = Math.min(vodEnd, rec.end_time);
       if (recEnd <= recStart) continue;
 
-      if (recEnd <= targetTs) {
+      if (recEnd <= adjustedTs) {
         videoSeconds += (recEnd - recStart);
-      } else if (recStart < targetTs) {
-        videoSeconds += Math.max(0, targetTs - recStart);
+      } else if (recStart < adjustedTs) {
+        videoSeconds += Math.max(0, adjustedTs - recStart);
         return videoSeconds;
       } else {
         return videoSeconds;
@@ -8780,24 +9433,28 @@ export class FrigateEventsCard extends LitElement {
   private _videoOffsetToWallClock(videoOffset: number): number {
     const vodStart = this._timelineVodStartTs || this._timelineStartTs;
     const vodEnd = this._timelineVodEndTs || this._timelineEndTs;
-    if (!this._timelineRecordings.length) {
-      return vodStart + videoOffset;
-    }
-    let accumulated = 0;
-    let lastEnd = vodStart;
-    for (const rec of this._timelineRecordings) {
-      const recStart = Math.max(vodStart, rec.start_time);
-      const recEnd = Math.min(vodEnd, rec.end_time);
-      if (recEnd <= recStart) continue;
-      lastEnd = recEnd;
+    let base = vodStart + videoOffset;
+    if (this._timelineRecordings.length) {
+      let accumulated = 0;
+      let lastEnd = vodStart;
+      let matched = false;
+      for (const rec of this._timelineRecordings) {
+        const recStart = Math.max(vodStart, rec.start_time);
+        const recEnd = Math.min(vodEnd, rec.end_time);
+        if (recEnd <= recStart) continue;
+        lastEnd = recEnd;
 
-      const dur = recEnd - recStart;
-      if (accumulated + dur >= videoOffset) {
-        return recStart + (videoOffset - accumulated);
+        const dur = recEnd - recStart;
+        if (accumulated + dur >= videoOffset) {
+          base = recStart + (videoOffset - accumulated);
+          matched = true;
+          break;
+        }
+        accumulated += dur;
       }
-      accumulated += dur;
+      if (!matched) base = lastEnd;
     }
-    return lastEnd;
+    return base + this._getTimelineSyncOffsetSec();
   }
 
   private _loadTimelineVideo(

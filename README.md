@@ -13,7 +13,7 @@ An all-in-one Lovelace card for Frigate: recent detection gallery, WebRTC live v
 <details>
 <summary><strong>Contents</strong></summary>
 
-- [What's New](#whats-new-in-v27)
+- [What's New](#whats-new-in-v28)
 - [Features](#features)
 - [Installation](#installation)
 - [Usage](#usage)
@@ -29,12 +29,13 @@ An all-in-one Lovelace card for Frigate: recent detection gallery, WebRTC live v
 
 </details>
 
-## What's New in v2.7
+## What's New in v2.8
 
-- **Interactive Temporary Mask Editor**: Click "Edit" on any active mask to modify its polygon directly over a live camera snapshot. Drag the fill to translate the whole mask, drag any edge to slide that boundary, or drag vertex pins to reshape. Includes one-click `Expand (+10%)`, `Shrink (-10%)`, and `Reset` controls.
+- **Interactive Mask Management**: Open **Manage Masks** from any event or the live feed to create, edit, or remove masks over a live camera snapshot. Drag the fill to translate the whole mask, drag any edge to slide that boundary, or drag vertex pins to reshape. Includes one-click `Expand (+10%)`, `Shrink (-10%)`, and `Reset` controls, and an **Add mask** button for masks that start from a blank rectangle instead of an event.
 - **Multi-Label Masking**: Specify comma-separated labels (such as `person, dog`) to apply the same mask polygon across multiple Frigate object filters simultaneously. All copies synchronize and clean up automatically on expiry.
 - **Directly Editable Timeline Start Time**: Click the `Start` chip to directly type hour and minute values with a one-click AM/PM toggle, or step with day and time steppers—eliminating native browser date picker popups.
 - **Restyled Timeline Controls & Finer Skips**: Control panels are grouped into cohesive tonal cards with a round scrubber handle and progress fill. Transport buttons now feature finer skips (`-1m`, `-30s`, `-10s`, `+10s`, `+30s`, `+1m`) that move by wall-clock time and seamlessly stream past video chunk boundaries, with `2h` and `24h` window options.
+- **Timeline Clock Sync & Default Speed**: `timeline_sync_offset` shifts the displayed clock and every seek by a few seconds so the scrubber matches the footage, and `timeline_default_playback_rate` sets the speed the Timeline opens at (`1x` by default).
 - **iPhone and Apple Watch Notification Actions**: Tapping temporary mask actions from iOS and Apple Watch notifications now works reliably by packing the event ID directly into the action identifier, preventing dropped action data.
 - **Smart TV Theater Mode & Event Deduplication**: Full-bleed 16:9 layout on TV browsers with D-pad friendly settings dialogs, alongside an optional `dedupe_events` setting to collapse near-simultaneous detections per camera and label.
 
@@ -158,7 +159,9 @@ show_timeline: true
 event_click_action: timeline # or detail - which modal opens when clicking an event
 timeline_on_click: true # legacy alias: false equals event_click_action detail
 timeline_default_window_hours: 1
+timeline_default_playback_rate: 1 # initial playback speed (0.5, 1, 2, 4, 8, 16...)
 timeline_event_seek_offset: 0
+timeline_sync_offset: -3 # seconds; -3 and '-3s' both mean 3 seconds behind
 
 # Optional: Reset display daily at a specific time (24hr format)
 daily_clear_time: "04:00"
@@ -188,7 +191,7 @@ video_on_hover: true
 
 This example adds a live WebRTC camera feed above the event gallery. The card supports two WebRTC streaming modes:
 
-1. **Home Assistant WebRTC API (Default)**: Negotiates WebRTC through Home Assistant's native camera WebSocket protocol (`camera/web_rtc_offer`). Ideal for remote viewing (e.g. Home Assistant Cloud / Nabu Casa) as signaling passes through HA.
+1. **Home Assistant WebRTC API (Default)**: Negotiates WebRTC through Home Assistant's native camera WebSocket protocol (`camera/webrtc/offer`). Ideal for remote viewing (e.g. Home Assistant Cloud / Nabu Casa) as signaling passes through HA.
 2. **Direct go2rtc WebRTC (`go2rtc_url`)**: Negotiates WebRTC directly with your Frigate `go2rtc` server via `go2rtc_url` (e.g. `http://192.168.1.211:1984`). Bypasses Home Assistant custom component dependencies, reducing HA CPU overhead and delivering sub-second startup times — ideal for local TV dashboards and wall tablets.
 
 > **Requirements:** Dashboard must be served over **HTTPS** (or `localhost`).
@@ -293,6 +296,7 @@ The Timeline modal plays continuous recordings from Frigate 0.13+ VOD, so you ca
 - **Window size**: Switch between `15m`, `30m`, `1h`, `2h`, `3h`, and `24h` recording windows.
 - **Opening window**: Opening from an event uses 30 minutes on desktop and 15 minutes on phone/tablet/TV. Opening without an event, such as from the live feed, starts with the last 24 hours.
 - **Fine controls**: Nudge playback with `-1m`, `-30s`, `-10s`, `+10s`, `+30s`, and `+1m` buttons. They move by wall-clock time, cross recording gaps and window edges, and stop at the start of footage or now.
+- **Timestamp sync**: If the clock above the playhead sits a few seconds ahead of or behind the footage, set `timeline_sync_offset` in the card config. A value like `-3` or `-3s` moves the displayed time 3 seconds behind the footage; positive values move it forward.
 - **Variable speed**: Use the `-`/`+` controls to step from `0.5x` up to `4096x` (speeds above `16x` use frame stepping), with gapless auto-advance across recording chunks.
 
 > **Note:** Timeline playback requires the Frigate integration and access to Frigate's VOD recordings. Streams are signed automatically, so HLS playback works on iOS Safari, the Home Assistant Companion App, and authenticated reverse proxies.
@@ -308,14 +312,14 @@ Right-clicking (desktop) or long-pressing (touch devices) any event thumbnail op
 * **Delete Event**: Permanently deletes the event, snapshot, and clip from Frigate and removes the thumbnail immediately.
 * **Temporary Masking (Optional)**: Add or remove a false-positive mask when the [companion integration](#temporary-masking-optional) is installed.
 
-Right-clicking the live feed exposes the same context menu, with direct shortcuts for **Timeline** and **Mask Manager**.
+Right-clicking the live feed exposes the same context menu, with direct shortcuts for **Timeline** and **Manage Masks**.
 
 ### Temporary Masking (Optional)
 
-The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr/frigate-temp-mask) companion integration enables temporary masks for recurring false detections such as a parked car, package, or wheelbarrow. Masks use a 10% expanded bounding box around the detection, are written to Frigate's config, and can be changed or removed later.
+The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr/frigate-temp-mask) companion integration enables temporary masks for recurring false detections such as a parked car, package, or wheelbarrow. Masks can start from an event's expanded bounding box or be drawn from scratch in the mask editor, are written to Frigate's config, and can be changed or removed later.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/saihgupr/frigate-events-card/main/images/snapshots/temp-mask.png" width="49%" alt="Temporary Mask Manager" />
+  <img src="https://raw.githubusercontent.com/saihgupr/frigate-events-card/main/images/snapshots/temp-mask.png" width="49%" alt="Manage Masks" />
   <img src="https://raw.githubusercontent.com/saihgupr/frigate-events-card/main/images/snapshots/temp-mask-3.png" width="49%" alt="Temporary mask polygon editor with resize controls and label field" />
 </p>
 
@@ -325,10 +329,11 @@ The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr
 </p>
 
 * **Interactive Polygon Editor**: Edit mask shapes inline over a live camera snapshot. Drag the fill to move the whole mask, drag edges to slide boundaries, or pull vertex pins. Quick controls let you Expand (+10%), Shrink (-10%), or Reset to Frigate's detected bounding box.
+* **Create masks without an event**: Click **Add mask** in the mask editor, pick a camera, shape the rectangle over its live snapshot, choose labels and a duration, and save. The card generates the mask id and writes it to Frigate just like an event mask. Requires Frigate Temporary Mask 1.2.0 or newer.
 * **Flexible durations**: Set a mask for 1h, 8h, 24h, 7d, or no expiry with live countdowns. Expired masks prune automatically, including across Frigate restarts and outages.
 * **Multiple object labels**: Enter comma-separated labels (such as `person, dog`) in a mask's Label field to write the same mask under each object filter. Removing or expiring the mask cleans up every copy.
-* **Live previews**: The Mask Manager captures a fresh camera snapshot and overlays each active mask polygon.
-* **Instant removal**: Remove a mask directly from the context menu or Mask Manager without waiting for detector restarts on Frigate 0.18+.
+* **Live previews**: Manage Masks captures a fresh camera snapshot and overlays each active mask polygon.
+* **Instant removal**: Remove a mask directly from the context menu or Manage Masks without waiting for detector restarts on Frigate 0.18+.
 
 #### Setup
 
@@ -352,11 +357,14 @@ The card works standalone. The [`frigate_temp_mask`](https://github.com/saihgupr
 
 The card automatically detects the integration and adds **Temporary Mask**, **Change Duration**, and **Remove Mask** to the context menu.
 
+> [!IMPORTANT]
+> **Add mask requires Frigate Temporary Mask 1.2.0 or newer.** Update the integration in HACS (or re-copy `custom_components/frigate_temp_mask`) before using it; 1.1.0 only accepts event-based masks.
+
 > [!NOTE]
 > **Restart Behavior by Frigate Version**:
 > * **Adding or Updating Masks:** Frigate **automatically restarts** its internal detector process (~1–2 seconds) so false alarms stop immediately.
 > * **Removing Masks on Frigate 0.18+:** The mask is **instantly disabled** via the Frigate API (`PUT /api/camera/{camera}/set/object_mask/{name}`) and cleaned from `config.yml` — **no detector restart required**.
-> * **Removing Masks on Frigate 0.13 and earlier:** The mask is cleaned from `config.yml` without restarting Frigate. The **Pending Restart Tracker** in the Mask Manager provides a 1-click **Restart Frigate** button.
+> * **Removing Masks on Frigate 0.13 and earlier:** The mask is cleaned from `config.yml` without restarting Frigate. The **Pending Restart Tracker** in Manage Masks provides a 1-click **Restart Frigate** button.
 
 <details>
 <summary><strong>Integration Services Reference</strong> (Click to expand)</summary>
@@ -365,7 +373,7 @@ The `frigate_temp_mask` integration exposes the following services under Home As
 
 | Service | Description | Key Parameters |
 |---|---|---|
-| `frigate_temp_mask.add_mask` | Adds a temporary bounding-box mask around a false detection in Frigate. | `event_id` (required), `duration_hours` (default: 24), `camera` (optional, auto-inferred from event), `padding` (default: 0.10), `mask_id` (optional) |
+| `frigate_temp_mask.add_mask` | Adds a temporary mask for a false detection, or a manual mask drawn in the card. | `event_id` (optional for manual masks), `camera` (required for manual masks), `polygon` (manual masks), `label`, `duration_hours` (default: 24), `padding` (default: 0.10), `mask_id` (optional) |
 | `frigate_temp_mask.set_duration` | Updates the expiration duration for an active temporary mask without restarting Frigate. | `mask_id` (required), `duration_hours` (required) |
 | `frigate_temp_mask.remove_mask` | Removes a temporary mask from Frigate config on disk without interrupting recordings. | `mask_id` (required) |
 | `frigate_temp_mask.prune_all` | Removes all temporary masks from Frigate configuration. | *None* |
@@ -505,7 +513,9 @@ The most common settings to get you started:
 | `event_click_action` | string | `timeline` | Which modal opens when clicking an event: `timeline` or `detail`. Takes precedence over legacy `timeline_on_click`. |
 | `timeline_on_click` | boolean | `true` | Legacy: `false` opens details instead of Timeline (same as `event_click_action: detail`). Open the Timeline directly when clicking an event thumbnail (requires `video` and `show_timeline`). |
 | `timeline_default_window_hours` | number | `0.5` desktop / `0.25` mobile | Default window when opening from an event. When unset, desktop uses 30 minutes and phone/tablet/TV uses 15 minutes. Opening without an event always starts at 24 hours. |
+| `timeline_default_playback_rate` | number \| string | `1` | Initial playback speed when opening the Timeline (`0.5`, `1`, `2`, `4`, `8`, `16`, up to `4096`; `'4x'` is also accepted). Clicking the speed readout still resets playback to `1x`. |
 | `timeline_event_seek_offset` | number \| map | thumbnail frame on Frigate 0.18+, `video_start_skip_seconds` on 0.13 | Seconds added/subtracted when seeking to an event in the Timeline (e.g. `5` or `-5`). Supports per-label/zone map. When unset on Frigate 0.18+, the Timeline opens 2 seconds before the frame Frigate used for the event thumbnail, which is the moment the event took place. On 0.13 it reuses `video_start_skip_seconds` so it starts where event clips start. Set a value to override both. |
+| `timeline_sync_offset` | number \| string | `0` | Shifts the timeline clock against the footage. `-3`, `-3s`, and `'+2.5s'` are all accepted. Negative values move the displayed time behind the frames; positive values move it forward. Applied to the scrubber clock and event seeks. |
 | `timeline_show_mute` | boolean | `true` | Show the mute toggle button on hover over the Timeline video player. Setting `show_mute: false` (or `live_view_show_mute: false`) also hides it; an explicit `timeline_show_mute` wins. |
 
 ### Advanced Detail Modal & Debug Settings
@@ -552,6 +562,7 @@ Click an issue to expand the fix.
 <summary><strong>"Live feed unavailable" or WebRTC stream fails</strong></summary>
 
 - **HTTPS Required**: Browsers only allow WebRTC (`RTCPeerConnection`) in secure contexts (**HTTPS** or `localhost`). Plain HTTP (e.g., `http://192.168.1.xxx:8123`) prevents WebRTC from connecting.
+- **macOS Home Assistant Companion App**: The macOS desktop app runs inside `WKWebView`, which restricts certain WebRTC and local-network capabilities. Open Home Assistant in a desktop browser (Safari, Chrome, etc.) or a Safari Dock PWA over HTTPS if `live_view` does not play inside the Mac app.
 - **Camera Entity Format**: Ensure `live_view_entity` is the full entity ID (e.g. `camera.front_door`), not just `front_door`.
 - **Frigate on a Remote Server / Unraid Docker**: Configure `go2rtc_url` for a direct connection:
   ```yaml

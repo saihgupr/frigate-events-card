@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, HomeAssistantError, ServiceCall
+from homeassistant.core import HomeAssistant, HomeAssistantError, ServiceCall, SupportsResponse
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
@@ -1129,6 +1129,7 @@ async def _async_setup_core(hass: HomeAssistant) -> bool:
                 "expired_count": expired_count,
                 "frigate_version": ver_str,
                 "supports_dynamic_toggle": supports_dyn,
+                "supports_restart_report": True,
         }
         sensor = domain_data.get("mask_sensor")
         if sensor:
@@ -1335,15 +1336,20 @@ async def _async_setup_core(hass: HomeAssistant) -> bool:
             _LOGGER.warning("Error reconciling Frigate temporary masks from config: %s", e)
 
     async def async_handle_add_mask(call: ServiceCall):
+        restarted_frigate = False
         camera = (call.data.get("camera") or "").strip()
         raw_event_id = call.data.get("event_id")
         event_id = str(raw_event_id).strip().strip("\"'") if raw_event_id is not None else ""
-        if not event_id:
-            raise HomeAssistantError("An event_id is required to add a temporary mask")
         raw_mask_id = call.data.get("mask_id")
         mask_id = str(raw_mask_id).strip().strip("\"'") if raw_mask_id else ""
         if not mask_id:
-            mask_id = event_id.split("-")[0] if "-" in event_id else event_id or "manual"
+            if event_id:
+                mask_id = event_id.split("-")[0] if "-" in event_id else event_id
+            else:
+                # Manual masks (created from the card's mask editor) have no
+                # event to derive an id from. A timestamp keeps the id unique
+                # and lets expiry metadata parse a creation time.
+                mask_id = f"manual-{int(datetime.now(timezone.utc).timestamp())}"
         box_str = call.data.get("box", "")
         try:
             duration_hours = float(call.data.get("duration_hours", 24))
@@ -1412,7 +1418,7 @@ async def _async_setup_core(hass: HomeAssistant) -> bool:
                 camera,
                 mask_id,
             )
-            raise HomeAssistantError(f"Could not get a valid bounding box for Frigate event {event_id}")
+            raise HomeAssistantError("Could not resolve a mask polygon or bounding box")
 
         if not camera:
             raise HomeAssistantError("A camera is required to add a temporary mask")
@@ -1554,6 +1560,7 @@ async def _async_setup_core(hass: HomeAssistant) -> bool:
 
                 # Restart applied all pending changes
                 domain_data["pending_restart_masks"].clear()
+                restarted_frigate = True
             except Exception as e:
                 _LOGGER.error("Failed to save Frigate config: %s", e)
                 raise HomeAssistantError(f"Failed to save the temporary mask to Frigate: {e}") from e
@@ -1601,6 +1608,11 @@ async def _async_setup_core(hass: HomeAssistant) -> bool:
             _LOGGER.info("Added temporary mask %s for %s (%s hours)", mask_id, camera, duration_hours)
         else:
             _LOGGER.info("Added temporary mask %s for %s (infinite / no auto-expiration)", mask_id, camera)
+
+        return {
+            "restarted": restarted_frigate,
+            "duration_only": is_duration_only,
+        }
 
     async def _async_remove_mask(raw_mask_id: object) -> None:
         """Remove a temporary mask by id.
@@ -1912,8 +1924,9 @@ async def _async_setup_core(hass: HomeAssistant) -> bool:
 
     async_register_admin_service(
         hass, DOMAIN, "add_mask", async_handle_add_mask,
+        supports_response=SupportsResponse.OPTIONAL,
         schema=vol.Schema({
-            vol.Required("event_id"): str,
+            vol.Optional("event_id"): str,
             vol.Optional("camera"): str,
             vol.Optional("mask_id"): str,
             vol.Optional("box"): str,
