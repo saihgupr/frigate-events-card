@@ -10,13 +10,15 @@ import { FrigateBoundingBox, FrigateEvent, FrigateEventChange, FrigatePathPoint 
 import { getEvents, getRecordings, getEventSnapshotURL, getEventThumbnailURL, signPath, toRelativePath, getCachedSignedPath, subscribeToEvents, getEventClipURL, getEventHlsURL, getVodClipURL, getVodHlsURL, deleteEvent } from './frigate/api';
 import Hls from 'hls.js';
 
-const CARD_VERSION = '2.8.0';
+const CARD_VERSION = '2.8.0.1';
 // Shown when the temp-mask integration predates the manual Add mask path.
 const TEMP_MASK_UPDATE_HINT = 'Update Frigate Temporary Mask to 1.2.0 or newer in the Marketplace, then restart Home Assistant.';
 
 // How often to poll for new events as a fallback (in ms)
 // This handles cases where WebSocket subscriptions silently die
 const FALLBACK_POLL_INTERVAL = 10000; // 10 seconds
+// Longest the gallery stays frozen on cached events while Frigate looks offline.
+const OFFLINE_FREEZE_MAX_MS = 60000;
 const HOVER_CROP_DEFAULT_SMOOTHING = 1.0; // 0.0 is jerky, 1.0 is smoothest
 const HOVER_CROP_MARGIN_PERCENT = 0.20; // 20% margin on each side of the container
 
@@ -222,6 +224,7 @@ export class FrigateEventsCard extends LitElement {
   private _loadRetryTimer?: number;
   private _webrtcReconnectTimer?: number;
   private _pollInterval?: number;
+  private _offlineFreezeSince?: number;
   private _boundVisibilityHandler?: () => void;
   private _boundKeyDownHandler?: (e: KeyboardEvent) => void;
   private _boundDebugVersionHandler?: (e: KeyboardEvent) => void;
@@ -1668,9 +1671,18 @@ export class FrigateEventsCard extends LitElement {
     if (!this.hass || !this._config) return;
 
     // Freeze gallery while Frigate is off: keep last events, skip poll flashing.
+    // Bounded, so a status sensor that stays unavailable cannot freeze the
+    // gallery forever while notifications and the timeline keep updating.
     if (this._events.length > 0 && this._isFrigateOffline()) {
-      if (this._loading) this._loading = false;
-      return;
+      if (this._offlineFreezeSince === undefined) {
+        this._offlineFreezeSince = Date.now();
+      }
+      if (Date.now() - this._offlineFreezeSince < OFFLINE_FREEZE_MAX_MS) {
+        if (this._loading) this._loading = false;
+        return;
+      }
+    } else {
+      this._offlineFreezeSince = undefined;
     }
 
     if (this._error !== undefined) {
@@ -1689,13 +1701,16 @@ export class FrigateEventsCard extends LitElement {
         ? Math.max(fetchLimit, Math.min(fetchLimit * 2, 200))
         : fetchLimit;
 
+      // No has_snapshot filter here. Frigate only flips has_snapshot on once a
+      // snapshot is written, so filtering on it can leave the gallery on older
+      // events while the timeline, which never filtered, keeps moving.
+      // Tiles fall back to the event thumbnail when there is no snapshot.
       const events = await getEvents(this.hass, {
         instance_id: this._config.frigate_client_id,
         cameras: this._config.cameras,
         labels: this._config.labels,
         zones: this._config.zones,
         limit: requestLimit,
-        has_snapshot: true,
       });
 
       // Backend can return [] during the shutdown window before sensor.frigate_status

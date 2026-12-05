@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Fixed: **Gallery no longer stays on old events** — the gallery asked Frigate only for events that already had a snapshot. Frigate sets `has_snapshot` only once a snapshot is written, so newer detections could be filtered out and the tiles stayed on older events while notifications and the Timeline, which never filtered, kept moving. The gallery now loads the newest events and falls back to the event thumbnail when there is no snapshot. The offline freeze that keeps tiles from flashing is also limited to 60 seconds now, so a `sensor.frigate_status` stuck on unavailable can no longer stop refreshes for good.
 - Fixed: **Add mask now says when the integration is too old** — Frigate Temporary Mask 1.1.0 cannot create a mask from a camera and polygon without an event, so the button only produced `Could not add the mask.` The card now reads the mask sensor, blocks Add mask until the integration is 1.2.0 or newer, and shows a Marketplace update notice; a rejected save also repeats those instructions instead of the generic error.
 
 ## [2.8.0] - 2026-12-03
