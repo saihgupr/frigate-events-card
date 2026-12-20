@@ -141,6 +141,9 @@ show_scroll_arrows: true
 # Optional: Bounding box overlay (snapshots)
 show_bounding_box: true
 
+# Optional: Frigate timestamp overlay (detail modal snapshot)
+show_timestamp: true
+
 # Optional: Detail modal metadata visibility toggles
 show_description: true
 show_date: true
@@ -528,6 +531,7 @@ The most common settings to get you started:
 | `show_zones` | boolean | `true` | Show the physical zones (locations) in the event details modal popup. |
 | `show_modal_navigation` | boolean | `false` | Show previous/next navigation buttons (◀/▶) in the event details modal popup (keyboard arrow keys remain always active). |
 | `show_bounding_box` | boolean | `true` | Show the detection bounding box overlays on event snapshots. |
+| `show_timestamp` | boolean | `true` | Show Frigate's timestamp overlay on the snapshot in the event details modal popup. |
 | `debug` | boolean | `false` | Enable debug mode to display the current card version number above snapshots. |
 
 </details>

@@ -5824,7 +5824,7 @@ export class FrigateEventsCard extends LitElement {
     const clientId = this._config?.frigate_client_id || 'frigate';
     const snapshotUrl = getEventSnapshotURL(clientId, event.id, {
       bbox: this._config?.show_bounding_box !== false,
-      timestamp: true,
+      timestamp: this._config?.show_timestamp !== false,
       cacheBust: event.end_time || undefined
     });
     const thumbnailUrl = getEventThumbnailURL(clientId, event.id);
