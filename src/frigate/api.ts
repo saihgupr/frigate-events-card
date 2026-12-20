@@ -114,7 +114,7 @@ export function getEventSnapshotURL(
     const params = new URLSearchParams();
     if (options?.bbox !== undefined) params.set('bbox', options.bbox ? '1' : '0');
     if (options?.crop !== undefined) params.set('crop', options.crop ? '1' : '0');
-    if (options?.timestamp) params.set('timestamp', '1');
+    if (options?.timestamp !== undefined) params.set('timestamp', options.timestamp ? '1' : '0');
     if (options?.cacheBust) params.set('h', String(options.cacheBust));
 
     const queryString = params.toString();
