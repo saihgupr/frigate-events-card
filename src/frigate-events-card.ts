@@ -1912,6 +1912,28 @@ export class FrigateEventsCard extends LitElement {
         max-width: 100%;
         margin: 0 auto;
         overflow: hidden;
+        touch-action: manipulation;
+      }
+
+      .frigate-events-modal-image-container:fullscreen,
+      .frigate-events-modal-image-container:-webkit-full-screen {
+        width: 100vw;
+        height: 100dvh;
+        max-width: 100vw;
+        max-height: 100dvh;
+        background: #000;
+      }
+
+      .frigate-events-modal-image-container:fullscreen img,
+      .frigate-events-modal-image-container:fullscreen video,
+      .frigate-events-modal-image-container:-webkit-full-screen img,
+      .frigate-events-modal-image-container:-webkit-full-screen video {
+        max-width: 100vw;
+        max-height: 100dvh;
+      }
+
+      .frigate-events-modal-image-container.is-zoomed {
+        touch-action: none;
       }
 
       .frigate-events-modal-image-container img,
@@ -1923,12 +1945,14 @@ export class FrigateEventsCard extends LitElement {
         max-height: 60dvh;
         object-fit: contain;
         background-color: #1c1c1c;
+        transform-origin: center center;
+        will-change: transform;
       }
 
-      .frigate-events-modal-close {
+      .frigate-events-modal-close,
+      .frigate-events-modal-fullscreen {
         position: absolute;
         top: 10px;
-        right: 10px;
         background: rgba(0, 0, 0, 0.65);
         color: #ffffff;
         width: 30px;
@@ -1946,18 +1970,57 @@ export class FrigateEventsCard extends LitElement {
         box-sizing: border-box;
       }
 
-      .frigate-events-modal-close svg {
+      .frigate-events-modal-close {
+        right: 10px;
+      }
+
+      .frigate-events-modal-fullscreen {
+        right: 48px;
+      }
+
+      .frigate-events-modal-close svg,
+      .frigate-events-modal-fullscreen svg {
         width: 16px;
         height: 16px;
         fill: currentColor;
         display: block;
         pointer-events: none;
+      }
+
+      .frigate-events-modal-close svg {
         transform: translateY(0.75px);
       }
 
-      .frigate-events-modal-close:hover {
+      .frigate-events-modal-close:hover,
+      .frigate-events-modal-fullscreen:hover {
         background: rgba(0, 0, 0, 0.9);
         transform: scale(1.06);
+      }
+
+      .frigate-events-modal-zoom-reset {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        z-index: 10;
+        background: rgba(0, 0, 0, 0.65);
+        color: #ffffff;
+        border: none;
+        border-radius: 999px;
+        padding: 5px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.2;
+        cursor: pointer;
+        transition: background 0.2s, opacity 0.2s;
+        backdrop-filter: blur(4px);
+      }
+
+      .frigate-events-modal-zoom-reset:hover {
+        background: rgba(0, 0, 0, 0.9);
+      }
+
+      .frigate-events-modal-zoom-reset[hidden] {
+        display: none;
       }
 
       .frigate-events-modal-nav {
@@ -5898,6 +5961,10 @@ export class FrigateEventsCard extends LitElement {
                </video>`
             : `<img src="${escapeHtml(modalImgUrl)}" alt="${escapeHtml(event.label)}" />`
           }          ${nextBtnHtml}
+          <button class="frigate-events-modal-zoom-reset" type="button" title="Reset zoom" hidden>1× Reset</button>
+          <button class="frigate-events-modal-fullscreen" type="button" title="Fullscreen" aria-label="Toggle fullscreen">
+            <svg viewBox="0 0 24 24"><path d="M5,5H10V7H7V10H5V5M14,5H19V10H17V7H14V5M17,14H19V19H14V17H17V14M10,17V19H5V14H7V17H10Z"/></svg>
+          </button>
           <button class="frigate-events-modal-close" title="Close">
             <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
           </button>
@@ -5961,6 +6028,248 @@ export class FrigateEventsCard extends LitElement {
     const closeBtn = container.querySelector('.frigate-events-modal-close');
     closeBtn?.addEventListener('click', () => this._handleModalClose());
 
+    // Mobile pinch-to-zoom, pan, double-tap zoom, and fullscreen controls
+    const mediaContainer = container.querySelector('.frigate-events-modal-image-container') as HTMLElement | null;
+    const mediaEl = container.querySelector('.frigate-events-modal-image-container video, .frigate-events-modal-image-container img') as HTMLElement | null;
+    const resetZoomBtn = container.querySelector('.frigate-events-modal-zoom-reset') as HTMLButtonElement | null;
+    const fullscreenBtn = container.querySelector('.frigate-events-modal-fullscreen') as HTMLButtonElement | null;
+
+    if (mediaContainer && mediaEl) {
+      let scale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      const MIN_SCALE = 1;
+      const MAX_SCALE = 5;
+
+      let isPinching = false;
+      let pinchStartDist = 0;
+      let pinchStartScale = 1;
+      let pinchStartX = 0;
+      let pinchStartY = 0;
+      let pinchStartMidX = 0;
+      let pinchStartMidY = 0;
+
+      let isPanning = false;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panOriginX = 0;
+      let panOriginY = 0;
+
+      let lastTapTime = 0;
+      let lastTapX = 0;
+      let lastTapY = 0;
+
+      const clampTranslation = () => {
+        const rect = mediaContainer.getBoundingClientRect();
+        const maxX = Math.max(0, (rect.width * (scale - 1)) / 2);
+        const maxY = Math.max(0, (rect.height * (scale - 1)) / 2);
+        translateX = Math.max(-maxX, Math.min(maxX, translateX));
+        translateY = Math.max(-maxY, Math.min(maxY, translateY));
+      };
+
+      const applyTransform = () => {
+        if (scale <= 1.01) {
+          scale = 1;
+          translateX = 0;
+          translateY = 0;
+          mediaEl.style.transform = '';
+          mediaContainer.classList.remove('is-zoomed');
+          if (resetZoomBtn) resetZoomBtn.hidden = true;
+        } else {
+          clampTranslation();
+          mediaEl.style.transform = `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`;
+          mediaContainer.classList.add('is-zoomed');
+          if (resetZoomBtn) {
+            resetZoomBtn.hidden = false;
+            resetZoomBtn.textContent = `${scale.toFixed(1)}× · Reset`;
+          }
+        }
+      };
+
+      const getTouchDist = (t1: Touch, t2: Touch) =>
+        Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+      const isOnVideoControlsStrip = (clientY: number): boolean => {
+        if (!videoEl) return false;
+        const rect = mediaEl.getBoundingClientRect();
+        return clientY >= rect.bottom - 56;
+      };
+
+      const isOnOverlayButton = (target: EventTarget | null): boolean =>
+        target instanceof Element && !!target.closest('button');
+
+      resetZoomBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        scale = 1;
+        translateX = 0;
+        translateY = 0;
+        applyTransform();
+      });
+
+      mediaContainer.addEventListener('touchstart', (e: TouchEvent) => {
+        if (isOnOverlayButton(e.target)) return;
+        if (e.touches.length === 2) {
+          isPinching = true;
+          isPanning = false;
+          pinchStartDist = getTouchDist(e.touches[0], e.touches[1]);
+          pinchStartScale = scale;
+          pinchStartX = translateX;
+          pinchStartY = translateY;
+          pinchStartMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          pinchStartMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          e.preventDefault();
+        } else if (e.touches.length === 1) {
+          const touch = e.touches[0];
+          const inControls = isOnVideoControlsStrip(touch.clientY);
+          if (scale > 1 && !inControls) {
+            isPanning = true;
+            panStartX = touch.clientX;
+            panStartY = touch.clientY;
+            panOriginX = translateX;
+            panOriginY = translateY;
+          }
+          if (!inControls) {
+            const now = Date.now();
+            if (now - lastTapTime < 300 && Math.hypot(touch.clientX - lastTapX, touch.clientY - lastTapY) < 28) {
+              e.preventDefault();
+              if (scale > 1.01) {
+                scale = 1;
+                translateX = 0;
+                translateY = 0;
+              } else {
+                const rect = mediaContainer.getBoundingClientRect();
+                const offsetX = touch.clientX - (rect.left + rect.width / 2);
+                const offsetY = touch.clientY - (rect.top + rect.height / 2);
+                scale = 2.5;
+                translateX = -offsetX * (scale - 1);
+                translateY = -offsetY * (scale - 1);
+              }
+              applyTransform();
+              lastTapTime = 0;
+            } else {
+              lastTapTime = now;
+              lastTapX = touch.clientX;
+              lastTapY = touch.clientY;
+            }
+          }
+        }
+      }, { passive: false });
+
+      mediaContainer.addEventListener('touchmove', (e: TouchEvent) => {
+        if (isPinching && e.touches.length === 2) {
+          e.preventDefault();
+          const dist = getTouchDist(e.touches[0], e.touches[1]);
+          if (pinchStartDist > 0) {
+            const rect = mediaContainer.getBoundingClientRect();
+            const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+            const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+            const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, pinchStartScale * (dist / pinchStartDist)));
+            const ratio = nextScale / pinchStartScale;
+            const centerX = rect.left + rect.width / 2;
+            const centerY = rect.top + rect.height / 2;
+            scale = nextScale;
+            translateX = (midX - centerX) - ((pinchStartMidX - centerX) - pinchStartX) * ratio;
+            translateY = (midY - centerY) - ((pinchStartMidY - centerY) - pinchStartY) * ratio;
+            applyTransform();
+          }
+        } else if (isPanning && e.touches.length === 1 && scale > 1.01) {
+          e.preventDefault();
+          const touch = e.touches[0];
+          translateX = panOriginX + (touch.clientX - panStartX);
+          translateY = panOriginY + (touch.clientY - panStartY);
+          applyTransform();
+        }
+      }, { passive: false });
+
+      mediaContainer.addEventListener('touchend', (e: TouchEvent) => {
+        if (e.touches.length < 2) {
+          isPinching = false;
+        }
+        if (e.touches.length === 1 && scale > 1.01 && !isOnVideoControlsStrip(e.touches[0].clientY)) {
+          isPanning = true;
+          panStartX = e.touches[0].clientX;
+          panStartY = e.touches[0].clientY;
+          panOriginX = translateX;
+          panOriginY = translateY;
+        } else if (e.touches.length === 0) {
+          isPanning = false;
+        }
+      });
+
+      mediaContainer.addEventListener('touchcancel', () => {
+        isPinching = false;
+        isPanning = false;
+      });
+
+      // Desktop Ctrl+wheel / trackpad pinch support
+      mediaContainer.addEventListener('wheel', (e: WheelEvent) => {
+        if (!e.ctrlKey) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.15 : 0.87;
+        scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale * factor));
+        applyTransform();
+      }, { passive: false });
+
+      if (fullscreenBtn) {
+        const updateFullscreenIcon = () => {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const fsDoc = document as any;
+          const isFs = !!(fsDoc.fullscreenElement || fsDoc.webkitFullscreenElement);
+          fullscreenBtn.innerHTML = isFs
+            ? '<svg viewBox="0 0 24 24"><path d="M14,14H19V16H16V19H14V14M5,14H10V19H8V16H5V14M8,5H10V10H5V8H8V5M19,8V10H14V5H16V8H19Z"/></svg>'
+            : '<svg viewBox="0 0 24 24"><path d="M5,5H10V7H7V10H5V5M14,5H19V10H17V7H14V5M17,14H19V19H14V17H17V14M10,17V19H5V14H7V17H10Z"/></svg>';
+          fullscreenBtn.title = isFs ? 'Exit fullscreen' : 'Fullscreen';
+        };
+
+        fullscreenBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const fsDoc = document as any;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const v = videoEl as any;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const mc = mediaContainer as any;
+          const isFs = !!(fsDoc.fullscreenElement || fsDoc.webkitFullscreenElement);
+
+          if (isFs) {
+            if (fsDoc.exitFullscreen) {
+              fsDoc.exitFullscreen().catch(() => {});
+            } else if (fsDoc.webkitExitFullscreen) {
+              fsDoc.webkitExitFullscreen();
+            }
+          } else if (mc.requestFullscreen) {
+            mc.requestFullscreen().catch(() => {
+              if (v?.webkitEnterFullscreen) {
+                v.webkitEnterFullscreen();
+              } else if (v?.requestFullscreen) {
+                v.requestFullscreen().catch(() => {});
+              }
+            });
+          } else if (v?.webkitEnterFullscreen) {
+            v.webkitEnterFullscreen();
+          } else if (mc.webkitRequestFullscreen) {
+            mc.webkitRequestFullscreen();
+          } else if (v?.requestFullscreen) {
+            v.requestFullscreen().catch(() => {});
+          }
+        });
+
+        document.addEventListener('fullscreenchange', updateFullscreenIcon);
+        document.addEventListener('webkitfullscreenchange', updateFullscreenIcon);
+        updateFullscreenIcon();
+
+        // Store cleanup on container so _removeModal / re-render cleans up cleanly
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const prevCleanup = (container as any).__fsCleanup;
+        if (typeof prevCleanup === 'function') prevCleanup();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (container as any).__fsCleanup = () => {
+          document.removeEventListener('fullscreenchange', updateFullscreenIcon);
+          document.removeEventListener('webkitfullscreenchange', updateFullscreenIcon);
+        };
+      }
+    }
+
     // Timeline button handler
     const timelineBtn = container.querySelector('[data-action="open-timeline"]');
     timelineBtn?.addEventListener('click', (e) => {
@@ -6021,8 +6330,13 @@ export class FrigateEventsCard extends LitElement {
   }
 
   private _removeModal(): void {
-    if (this._modalContainer && this._modalContainer.parentNode) {
-      this._modalContainer.parentNode.removeChild(this._modalContainer);
+    if (this._modalContainer) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const cleanup = (this._modalContainer as any).__fsCleanup;
+      if (typeof cleanup === 'function') cleanup();
+      if (this._modalContainer.parentNode) {
+        this._modalContainer.parentNode.removeChild(this._modalContainer);
+      }
       this._modalContainer = undefined;
     }
     if (this._boundKeyDownHandler) {
